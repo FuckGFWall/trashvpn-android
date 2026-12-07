@@ -2,16 +2,39 @@
     <string name="app_name" translatable="false">TrashVPN</string>
     <item name="ic_launcher" type="mipmap">@mipmap/ic_recents</item>
     <string name="settings_dropdown" translatable="false">%1$s  ▾</string>
+    <string name="quick_dropdown_a11y" translatable="false">%1$s, %2$s</string>
     <string name="node_latency" translatable="false">%1$d ms</string>
     <string name="exit_location_unknown" translatable="false">—</string>
     <item type="id" name="home_page"/>
+    <item type="id" name="home_settings"/>
+    <item type="id" name="home_brand"/>
+    <item type="id" name="home_connection_card"/>
     <item type="id" name="connection_state"/>
     <item type="id" name="preparation_status"/>
     <item type="id" name="exit_latency"/>
+    <item type="id" name="exit_country"/>
+    <item type="id" name="exit_data_center"/>
     <item type="id" name="settings_page"/>
     <item type="id" name="settings_intensity"/>
     <item type="id" name="settings_language"/>
+    <item type="id" name="settings_address_family"/>
+    <item type="id" name="home_address_family"/>
+    <item type="id" name="home_routing"/>
+    <item type="id" name="home_protocol"/>
+    <item type="id" name="settings_chain_protocols"/>
+    <item type="id" name="settings_routing"/>
+    <item type="id" name="settings_routing_country"/>
+    <item type="id" name="settings_routing_date"/>
+    <item type="id" name="settings_routing_update"/>
+    <item type="id" name="settings_routing_status"/>
+    <item type="id" name="settings_routing_progress"/>
+    <item type="id" name="settings_network"/>
+    <item type="id" name="settings_warp_outer"/>
+    <item type="id" name="settings_warp_inner"/>
     <item type="id" name="settings_update"/>
+    <item type="id" name="settings_version_check"/>
+    <item type="id" name="settings_version_number"/>
+    <item type="id" name="settings_version_status"/>
     <item type="id" name="settings_node_export"/>
     <item type="id" name="settings_node_export_format"/>
     <item type="id" name="settings_node_export_copy"/>

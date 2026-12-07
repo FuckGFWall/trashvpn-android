@@ -3,9 +3,8 @@ package com.leo.trashvpn;
 import android.app.Instrumentation;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.graphics.Color;
-import android.text.Spanned;
-import android.text.style.ForegroundColorSpan;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.TextView;
@@ -74,30 +73,37 @@ public class HomeWorkflowDeviceTest {
                 assertEquals(a.getString(R.string.vpn_verify_connection),progress.getText().toString());
                 assertNull(find(root,a.getString(R.string.vpn_verify_exit),false));
                 assertNotNull(find(root,"IPv4",false));
-                assertNull(find(root,"国家\u202F:\u202F🇺🇸",false));
+                assertFalse(root.<View>findViewById(R.id.exit_country).isShown());
                 a.onVpnStatus(WarpVpnService.Status.connected(ExitLocation.parse("loc=US\ncolo=LAX"),null));
                 assertEquals(a.getString(R.string.connected),state.getText().toString());
                 assertEquals("",progress.getText().toString());
                 assertNull(find(root,"IPv4",false));
-                View country=find(root,"国家\u202F:\u202F🇺🇸",false);
-                View center=find(root,"数据中心\u202F:\u202FLAX",false);
-                assertNotNull(country);
-                assertNotNull(center);
+                TextView country=root.findViewById(R.id.exit_country);
+                TextView center=root.findViewById(R.id.exit_data_center);
+                TextView delay=root.findViewById(R.id.exit_latency);
+                assertTrue(country.isShown());
+                assertEquals("🇺🇸",country.getText().toString());
+                assertEquals("LAX",center.getText().toString());
+                assertEquals("—",delay.getText().toString());
+                assertEquals(a.getString(R.string.exit_country,"🇺🇸"),country.getContentDescription().toString());
+                assertEquals(a.getString(R.string.exit_data_center,"LAX"),center.getContentDescription().toString());
                 assertEquals(HomeStyle.Symbol.Kind.GLOBE,
                         ((HomeStyle.Symbol)((ViewGroup)country.getParent()).getChildAt(0)).kind);
                 assertEquals(HomeStyle.Symbol.Kind.DATACENTER,
                         ((HomeStyle.Symbol)((ViewGroup)center.getParent()).getChildAt(0)).kind);
+                assertEquals(HomeStyle.Symbol.Kind.PULSE,
+                        ((HomeStyle.Symbol)((ViewGroup)delay.getParent()).getChildAt(0)).kind);
 
                 a.onVpnStatus(WarpVpnService.Status.connected(ExitLocation.UNKNOWN,null));
-                assertNotNull(find(root,"国家\u202F:\u202F—",false));
-                assertNotNull(find(root,"数据中心\u202F:\u202F—",false));
+                assertEquals("—",country.getText().toString());
+                assertEquals("—",center.getText().toString());
                 a.onVpnStatus(new WarpVpnService.Status(WarpVpnService.Stage.STOPPING,R.string.vpn_stopping,R.string.vpn_closing));
                 assertEquals("",progress.getText().toString());
                 assertNull(find(root,a.getString(R.string.vpn_stopping),false));
                 assertNull(find(root,a.getString(R.string.vpn_closing),false));
                 assertNotNull(find(root,"IPv4",false));
-                assertNull(find(root,"数据中心\u202F:\u202F—",false));
-                assertNull(find(root,"延迟\u202F:\u202F—",false));
+                assertFalse(center.isShown());
+                assertFalse(delay.isShown());
             } finally { a.finish(); }
         });
     }
@@ -137,7 +143,8 @@ public class HomeWorkflowDeviceTest {
                         ((TextView)find(root,"选择节点",false)).getTextSize(),.1f);
                 assertEquals(android.util.TypedValue.applyDimension(sp,13,metrics),
                         ((TextView)find(root,"延迟",false)).getTextSize(),.1f);
-                assertNotNull(find(root,"延迟\u202F:\u202F147 ms",false));
+                TextView exitDelay=root.findViewById(R.id.exit_latency);
+                assertEquals("147 ms",exitDelay.getText().toString());
                 assertNotNull(find(namedRow,"147 ms",false));
                 assertEquals(android.util.TypedValue.applyDimension(sp,12,metrics),
                         ((TextView)find(namedRow,"147 ms",false)).getTextSize(),.1f);
@@ -147,16 +154,10 @@ public class HomeWorkflowDeviceTest {
                 job.done=true;
                 NodeDiagnostics.current=job;
                 NodeDiagnostics.changed();
-                assertNotNull(find(root,"延迟\u202F:\u202F121 ms",false));
-                assertNotNull(find(namedRow,"121 ms",false));
-                TextView exitDelay=root.findViewById(R.id.exit_latency);
-                HomeStyle style=new HomeStyle(a,prefs.getString(HomeStyle.THEME_PREF,HomeStyle.DEFAULT_THEME));
-                int labelColor=style.dark?style.text:Color.BLACK;
-                assertDelayColors(exitDelay,"121 ms",((TextView)find(namedRow,"121 ms",false)).getCurrentTextColor(),labelColor);
+                assertExitLatency(exitDelay,"121 ms",namedRow);
                 job.results.put(active.endpoint(),-1L);
                 NodeDiagnostics.changed();
-                assertEquals("延迟\u202F:\u202F-1",exitDelay.getText().toString());
-                assertDelayColors(exitDelay,"-1",((TextView)find(namedRow,"-1",false)).getCurrentTextColor(),labelColor);
+                assertExitLatency(exitDelay,"-1",namedRow);
                 a.onVpnStatus(auto.switchingNode());
                 assertNotNull(find(root,a.getString(R.string.active_auto_node,name),true));
                 a.onVpnStatus(auto.switchRejected());
@@ -166,7 +167,7 @@ public class HomeWorkflowDeviceTest {
                         new WarpVpnService.ActiveNode(p,p.endpoints.get(0),true),null,202));
                 assertNotNull(find(root,a.getString(R.string.active_auto_node,p.name()+"01"),true));
                 assertNull(find(root,a.getString(R.string.active_auto_node,name),true));
-                assertNotNull(find(root,"延迟\u202F:\u202F202 ms",false));
+                assertEquals("202 ms",exitDelay.getText().toString());
                 assertNotNull(find(find(root,p.name()+"01",true),"202 ms",false));
                 a.onVpnStatus(WarpVpnService.Status.connected(ExitLocation.UNKNOWN,
                         new WarpVpnService.ActiveNode(p,p.endpoints.get(0),false)));
@@ -224,7 +225,8 @@ public class HomeWorkflowDeviceTest {
                 View home=root.findViewById(R.id.home_page);
                 assertTrue(settings.getTranslationX()>0);
                 assertEquals(View.INVISIBLE,gear.getVisibility()); // A rotating copy stays above the sliding page.
-                assertTrue(find(settings,"隧道协议",true).isEnabled());
+                assertTrue(home.<View>findViewById(R.id.home_protocol).isEnabled());
+                assertEquals(View.GONE,settings.<View>findViewById(R.id.settings_chain_protocols).getVisibility());
                 assertTrue(settings.<View>findViewById(R.id.settings_auto_connect).isEnabled());
                 a.switchProtocol(next);
                 assertTrue(old.cancel.get());
@@ -251,11 +253,14 @@ public class HomeWorkflowDeviceTest {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         device.runOnMainSync(()->{
             View root=a.getWindow().getDecorView();
+            SharedPreferences prefs=a.getSharedPreferences(NetworkSettings.PREFS,0);
+            String savedMode=prefs.getString(RoutingPolicy.MODE,null);
+            View routing=root.findViewById(R.id.home_routing);
             try {
                 assertNotNull(find(root,"选择节点",false));
                 assertNull(find(root,"测速",false));
                 assertNotNull(find(root,"延迟",false));
-                EnrollmentTask reg=new EnrollmentTask(false,EnrollmentTask.Action.CONNECT,null,
+                EnrollmentTask reg=new EnrollmentTask(EnrollmentTask.Action.CONNECT,null,
                         WarpProfile.Protocol.WG,ScanIntensity.MEDIUM);
                 EnrollmentTask.current=reg;
                 EnrollmentTask.observer.run();
@@ -265,12 +270,12 @@ public class HomeWorkflowDeviceTest {
                 assertNotNull(find(root,"2/7 配置协议 · 启用 WARP",false));
                 assertFalse(find(root,"连接 VPN",true).isEnabled());
                 assertFalse(find(root,"自动选择",true).isEnabled());
+                assertFalse(routing.isEnabled());
                 reg.step=WarpRegistration.Step.SAVE; reg.title=R.string.save_credentials;
                 EnrollmentTask.observer.run();
                 assertNotNull(find(root,"3/7 保存凭据 · 校验并保存凭据",false));
                 EnrollmentTask.current=null;
 
-                SharedPreferences prefs=a.getSharedPreferences(NetworkSettings.PREFS,0);
                 WarpProfile.Protocol selected=WarpProfile.Protocol.valueOf(prefs.getString("protocol","AWG"));
                 ScanService.Job scan=new ScanService.Job(selected,ScanIntensity.parse(prefs.getString("intensity",null)));
                 ScanService.current=scan;
@@ -288,6 +293,15 @@ public class HomeWorkflowDeviceTest {
                 ScanService.notifyUi();
                 assertNotNull(find(root,"6/7 节点验证 · 补充初筛",false));
                 assertEquals(72,scan.percent);
+                assertTrue(routing.isEnabled());
+                a.changeRoutingMode(RoutingPolicy.Mode.GLOBAL);
+                assertEquals("路由, 全局",routing.getContentDescription().toString());
+                a.changeRoutingMode(RoutingPolicy.Mode.SPLIT);
+                assertEquals(RoutingPolicy.Mode.SPLIT,RoutingPolicy.load(prefs).mode());
+                assertEquals("路由, 分流",routing.getContentDescription().toString());
+                assertSame(scan,ScanService.current);
+                assertFalse(scan.cancel.get());
+                assertEquals(72,scan.percent);
                 assertTrue(find(root,"暂停",false).isEnabled());
                 assertTrue(find(root,"设置",true).isEnabled());
                 assertFalse(find(root,"连接 VPN",true).isEnabled());
@@ -303,17 +317,72 @@ public class HomeWorkflowDeviceTest {
                 assertTrue(find(root,"连接 VPN",true).isEnabled());
                 assertTrue(find(root,"自动选择",true).isEnabled());
             } finally {
+                prefs.edit().putString(RoutingPolicy.MODE,savedMode).apply();
                 EnrollmentTask.current=null; ScanService.current=null; a.finish();
             }
         });
     }
-    private static void assertDelayColors(TextView label,String value,int numberColor,int labelColor) {
-        assertEquals(labelColor,label.getCurrentTextColor());
-        Spanned text=(Spanned)label.getText();
-        ForegroundColorSpan[] spans=text.getSpans(0,text.length(),ForegroundColorSpan.class);
-        assertEquals(1,spans.length);
-        assertEquals(numberColor,spans[0].getForegroundColor());
-        assertEquals(value,text.subSequence(text.getSpanStart(spans[0]),text.getSpanEnd(spans[0])).toString());
+
+    @Test public void homeCapsulesSizeToTextAndConnectedGearPaintsLarger() {
+        Instrumentation device=InstrumentationRegistry.getInstrumentation();
+        MainActivity a=(MainActivity)device.startActivitySync(new Intent(device.getTargetContext(),MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        int[] original=new int[4];
+        try {
+            device.waitForIdleSync();
+            device.runOnMainSync(()->{
+                View routing=a.findViewById(R.id.home_routing), protocol=a.findViewById(R.id.home_protocol);
+                original[0]=centerInRow(routing);
+                original[1]=centerInRow(protocol);
+                original[2]=protocol.getWidth();
+                original[3]=((View)protocol.getParent().getParent()).getWidth();
+                a.switchProtocol(WarpProfile.Protocol.WG);
+            });
+            device.waitForIdleSync();
+            device.runOnMainSync(()->{
+                ViewGroup routing=a.findViewById(R.id.home_routing), protocol=a.findViewById(R.id.home_protocol);
+                android.util.DisplayMetrics metrics=a.getResources().getDisplayMetrics();
+                TextView mode=(TextView)routing.getChildAt(0), name=(TextView)protocol.getChildAt(0);
+                assertEquals(android.util.TypedValue.applyDimension(android.util.TypedValue.COMPLEX_UNIT_SP,15,metrics),
+                        mode.getTextSize(),.1f);
+                assertEquals(mode.getMeasuredWidth()+routing.getPaddingLeft()+routing.getPaddingRight(),routing.getWidth());
+                assertEquals(name.getMeasuredWidth()+protocol.getPaddingLeft()+protocol.getPaddingRight(),protocol.getWidth());
+                assertTrue(routing.getWidth()<protocol.getWidth());
+                assertTrue(protocol.getWidth()>original[2]);
+                assertEquals(original[0],centerInRow(routing),1);
+                assertEquals(original[1],centerInRow(protocol),1);
+                assertTrue(centerInRow(protocol)-centerInRow(routing)>=original[3]/2-1);
+
+                View gear=a.findViewById(R.id.home_settings);
+                int idle=paintedGearWidth(gear);
+                assertTrue(idle>0);
+                a.onVpnStatus(WarpVpnService.Status.connected(ExitLocation.UNKNOWN,null));
+                assertTrue(paintedGearWidth(gear)>idle);
+                a.onVpnStatus(new WarpVpnService.Status(WarpVpnService.Stage.IDLE,R.string.disconnected,0));
+                assertEquals(idle,paintedGearWidth(gear));
+            });
+        } finally { device.runOnMainSync(a::finish); }
+    }
+    private static int centerInRow(View view) {
+        return ((View)view.getParent()).getLeft()+view.getLeft()+view.getWidth()/2;
+    }
+    private static int paintedGearWidth(View gear) {
+        Bitmap b=Bitmap.createBitmap(gear.getWidth(),gear.getHeight(),Bitmap.Config.ARGB_8888);
+        try {
+            gear.draw(new Canvas(b));
+            int low=b.getWidth(), high=-1;
+            for(int x=0;x<b.getWidth();x++) for(int y=0;y<b.getHeight();y++) {
+                if((b.getPixel(x,y)>>>24)>=128) { low=Math.min(low,x); high=Math.max(high,x); }
+            }
+            return Math.max(0,high-low+1);
+        } finally { b.recycle(); }
+    }
+    private static void assertExitLatency(TextView delay,String value,View namedRow) {
+        assertEquals(value,delay.getText().toString());
+        assertEquals(delay.getContext().getString(R.string.exit_latency,value),delay.getContentDescription().toString());
+        TextView node=(TextView)find(namedRow,value,false);
+        assertNotNull(node);
+        assertEquals(node.getCurrentTextColor(),delay.getCurrentTextColor());
     }
 
     private static View find(View v,String value,boolean desc) {

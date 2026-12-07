@@ -44,10 +44,13 @@ public class DiagnosticsDeviceTest {
                 ViewGroup home=a.findViewById(R.id.home_page);
                 assertTrue(find(home,"设置").performClick());
                 ViewGroup about=a.findViewById(R.id.settings_about);
+                View versionLine=(View)about.<View>findViewById(R.id.settings_version_number).getParent();
+                View versionRow=(View)about.<View>findViewById(R.id.settings_version_check).getParent();
+                assertEquals(about.indexOfChild(versionRow)+1,about.indexOfChild(versionLine));
                 List<String> rows=new ArrayList<>();
                 for(int i=0;i<about.getChildCount();i++) {
                     View row=about.getChildAt(i);
-                    if(row instanceof ViewGroup) rows.add(row.getContentDescription()==null?
+                    if(row instanceof ViewGroup && row!=versionLine) rows.add(row.getContentDescription()==null?
                             ((TextView)((ViewGroup)row).getChildAt(0)).getText().toString()
                             :row.getContentDescription().toString());
                 }

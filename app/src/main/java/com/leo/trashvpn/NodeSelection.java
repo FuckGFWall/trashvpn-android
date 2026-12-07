@@ -16,17 +16,35 @@ final class NodeSelection {
     private static final int[] MQ_PORT = {443,4443,8443,8095,500,4500,1701};
 
     static boolean allowed(WarpProfile.Protocol p, String endpoint) {
+        return allowed(p,IpFamily.V4,endpoint);
+    }
+    static boolean allowed(WarpProfile.Protocol p,IpFamily family,String endpoint) {
+        if (family==IpFamily.V6) {
+            try {
+                IpEndpoint parsed=IpEndpoint.parse(endpoint);
+                return parsed.toString().equals(endpoint) && Ipv6Candidates.allowed(p,parsed);
+            } catch (IllegalArgumentException e) { return false; }
+        }
+        if (p==WarpProfile.Protocol.WWARP) return DesktopSelection.allowed(endpoint);
+        boolean mq=p==WarpProfile.Protocol.MASQUE;
+        return allowed(endpoint,mq?MQ_SUBNETS:WG,mq?MQ_PORT:WG_PORT,mq);
+    }
+
+    static List<String> wireGuardSubnets() { return Collections.unmodifiableList(Arrays.asList(WG)); }
+
+    static boolean allowedWireGuard(String endpoint,int[] ports,boolean hostsOnly) {
+        return allowed(endpoint,WG,ports,hostsOnly);
+    }
+
+    private static boolean allowed(String endpoint,String[] subnets,int[] ports,boolean hostsOnly) {
         if (endpoint == null || !ENDPOINT.matcher(endpoint).matches()) return false;
         int separator=endpoint.indexOf(':');
         String ip=endpoint.substring(0,separator);
         try { TunnelIdentity.ipv4(ip); } catch (IllegalArgumentException e) { return false; }
-        boolean mq = p == WarpProfile.Protocol.MASQUE;
-        int lastDot=ip.lastIndexOf('.');
-        String subnet=ip.substring(0,lastDot);
-        if (!Arrays.asList(mq ? MQ_SUBNETS : WG).contains(subnet)) return false;
-        if (mq && (ip.endsWith(".0") || ip.endsWith(".255"))) return false;
+        if (!Arrays.asList(subnets).contains(ip.substring(0,ip.lastIndexOf('.')))) return false;
+        if (hostsOnly && (ip.endsWith(".0") || ip.endsWith(".255"))) return false;
         int targetPort=Integer.parseInt(endpoint.substring(separator+1));
-        for (int port : mq ? MQ_PORT : WG_PORT) if (port==targetPort) return true;
+        for (int port:ports) if (port==targetPort) return true;
         return false;
     }
 
@@ -34,7 +52,16 @@ final class NodeSelection {
         return candidates(p,history,random,level,level.candidates);
     }
     static List<String> candidates(WarpProfile.Protocol p,List<String> history,Random random,ScanIntensity level,int limit) {
+        return candidates(p,IpFamily.V4,history,random,level,limit);
+    }
+    static List<String> candidates(WarpProfile.Protocol p,IpFamily family,List<String> history,Random random,
+                                   ScanIntensity level,int limit) {
         if (limit<=0) return Collections.emptyList();
+        if (family==IpFamily.V6) return Ipv6Candidates.plan(p,level,history,random,limit);
+        if (p==WarpProfile.Protocol.WWARP) {
+            List<String> plan=DesktopSelection.candidates(history,random,level);
+            return new ArrayList<>(plan.subList(0,Math.min(limit,plan.size())));
+        }
         if (p==WarpProfile.Protocol.MASQUE)
             return masqueCandidates(history,random,level,Math.min(limit,level.poolSize()));
         LinkedHashSet<String> out = new LinkedHashSet<>();
@@ -111,18 +138,24 @@ final class NodeSelection {
         final long ms, p90Ms, time;
         final double medianMs, jitterMs;
         private final long[] samples;
+        final DesktopSelection.Quality desktop;
 
         /** Legacy cache rows had a mean and counts, but no observed distribution. */
         Score(String endpoint, int successes, int attempts, long ms, long time) {
-            this(endpoint,successes,attempts,ms,-1,-1,-1,time,null);
+            this(endpoint,successes,attempts,ms,-1,-1,-1,time,null,null);
         }
 
         private Score(String endpoint,int successes,int attempts,long ms,long p90Ms,
-                      double medianMs,double jitterMs,long time,long[] samples) {
-            if (successes<1 || attempts<successes || attempts>ScanIntensity.HIGH.samples || ms<=0 || ms>MAX_LATENCY_MS)
+                      double medianMs,double jitterMs,long time,long[] samples,DesktopSelection.Quality desktop) {
+            if ((desktop==null && (successes<1 || attempts<successes || attempts>ScanIntensity.HIGH.samples))
+                    || ms<=0 || ms>MAX_LATENCY_MS)
                 throw new IllegalArgumentException("Invalid measurement");
             this.endpoint=endpoint; this.successes=successes; this.attempts=attempts; this.ms=ms; this.time=time;
-            this.p90Ms=p90Ms; this.medianMs=medianMs; this.jitterMs=jitterMs; this.samples=samples;
+            this.p90Ms=p90Ms; this.medianMs=medianMs; this.jitterMs=jitterMs; this.samples=samples; this.desktop=desktop;
+        }
+
+        static Score desktop(String endpoint,long traceMs,DesktopSelection.Quality quality,long time) {
+            return new Score(endpoint,quality.replies(),quality.sent(),traceMs,-1,-1,-1,time,null,quality);
         }
 
         static Score measured(String endpoint,long[] samples,long time) {
@@ -143,7 +176,7 @@ final class NodeSelection {
             for (int i=0;i<ok;i++) sorted[i]=Math.abs(sorted[i]-median);
             Arrays.sort(sorted,0,ok);
             double jitter=ok>=2 ? median(sorted,ok) : -1; // median absolute deviation, not inflated by failures
-            return new Score(endpoint,ok,raw.length,Math.round((double)total/ok),p90,median,jitter,time,raw);
+            return new Score(endpoint,ok,raw.length,Math.round((double)total/ok),p90,median,jitter,time,raw,null);
         }
 
         private static double median(double[] sorted,int n) { return (sorted[(n-1)/2]+sorted[n/2])/2; }
@@ -153,6 +186,14 @@ final class NodeSelection {
 
         private int jitterBand() { return jitterMs<0 ? Integer.MAX_VALUE : (int)(jitterMs/JITTER_BAND_MS); }
         public int compareTo(Score o) {
+            if (desktop!=null || o.desktop!=null) {
+                if (desktop==null) return 1;
+                if (o.desktop==null) return -1;
+                int quality=desktop.compareTo(o.desktop);
+                if (quality!=0) return quality;
+                int trace=Long.compare(ms,o.ms); // Tie-break only; Trace is not the UDP RTT.
+                return trace!=0 ? trace : endpoint.compareTo(o.endpoint);
+            }
             // A neutral prior (one success and one failure) tempers small samples:
             // one lucky response does not count as demonstrated 100% reliability.
             int reliability=Integer.compare((o.successes+1)*(attempts+2),(successes+1)*(o.attempts+2));

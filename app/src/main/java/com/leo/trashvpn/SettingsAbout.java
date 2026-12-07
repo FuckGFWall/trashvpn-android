@@ -33,25 +33,54 @@ final class SettingsAbout {
     private static final String DONATE="https://itmanager.top/donate.html";
     private final Activity activity;
     private final HomeStyle style;
+    private SettingsTransferAction check;
+    private TextView checkStatus;
+    private boolean updateAvailable;
 
-    static void add(Activity activity,LinearLayout parent,HomeStyle style) {
-        new SettingsAbout(activity,style).build(parent);
+    static SettingsAbout add(Activity activity,LinearLayout parent,HomeStyle style,Runnable checkUpdate,Runnable openDownload) {
+        SettingsAbout about=new SettingsAbout(activity,style);
+        about.build(parent,checkUpdate,openDownload);
+        return about;
     }
 
     private SettingsAbout(Activity activity,HomeStyle style) { this.activity=activity; this.style=style; }
 
-    private void build(LinearLayout parent) {
+    private void build(LinearLayout parent,Runnable checkUpdate,Runnable openDownload) {
         LinearLayout about=section(parent,activity.getString(R.string.about),style.card);
         about.setId(R.id.settings_about);
         for(Link link:LINKS) {
             int color=style.dark?link.color:link.kind==GITHUB||link.kind==BRAND_X?0xff252528:link.color;
             String label=link.title==null?activity.getString(R.string.website):link.title;
-            about.addView(row(label,link.kind,color,EXTERNAL,null,false,()->open(link.url)));
+            about.addView(row(label,link.kind,color,EXTERNAL,false,()->open(link.url)));
             divider(about,59);
         }
-        about.addView(row(activity.getString(R.string.version),null,0,null,version(),false,null));
+        LinearLayout versionRow=row(activity.getString(R.string.version),null,0,null,false,null);
+        check=new SettingsTransferAction(activity,style,R.string.update_check,R.string.update_retry,
+                ()->{ if(updateAvailable) openDownload.run(); else checkUpdate.run(); });
+        check.setId(R.id.settings_version_check);
+        LinearLayout.LayoutParams position=new LinearLayout.LayoutParams(-2,-2);
+        position.setMarginStart(dp(8));
+        versionRow.addView(check,position);
+        about.addView(versionRow);
+
+        LinearLayout info=new LinearLayout(activity);
+        info.setGravity(Gravity.TOP);
+        info.setPaddingRelative(dp(14),0,dp(14),dp(10));
+        TextView number=text(version(),12,style.muted,false);
+        number.setId(R.id.settings_version_number);
+        number.setTextDirection(View.TEXT_DIRECTION_LTR);
+        info.addView(number,new LinearLayout.LayoutParams(-2,-2));
+        checkStatus=text("",12,style.muted,false);
+        checkStatus.setId(R.id.settings_version_status);
+        checkStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        LinearLayout.LayoutParams hint=new LinearLayout.LayoutParams(0,-2,1);
+        hint.setMarginStart(dp(10));
+        info.addView(checkStatus,hint);
+        about.addView(info);
+        renderUpdate(UpdateChecker.Phase.IDLE);
+
         divider(about,14);
-        about.addView(row(activity.getString(R.string.connection_diagnostics),PULSE,style.tint,NEXT,null,false,()->
+        about.addView(row(activity.getString(R.string.connection_diagnostics),PULSE,style.tint,NEXT,false,()->
                 ConnectionDiagnosticsActivity.open(activity)));
 
         String donateLabel=activity.getString(R.string.donate);
@@ -61,7 +90,23 @@ final class SettingsAbout {
                 new int[]{0xffce3805,0xffb91f0c});
         gradient.setCornerRadius(dp(18));
         donate.setBackground(gradient);
-        donate.addView(row(donateLabel,HEART,Color.WHITE,EXTERNAL,null,true,()->open(DONATE)));
+        donate.addView(row(donateLabel,HEART,Color.WHITE,EXTERNAL,true,()->open(DONATE)));
+    }
+
+    void renderUpdate(UpdateChecker.Phase phase) {
+        updateAvailable=phase==UpdateChecker.Phase.AVAILABLE;
+        boolean error=phase==UpdateChecker.Phase.FAILED;
+        check.setActionText(updateAvailable?R.string.update_download:R.string.update_check);
+        check.render(phase.busy(),error);
+        checkStatus.setTextColor(error?style.error:style.muted);
+        checkStatus.setText(switch(phase) {
+            case IDLE -> R.string.update_hint;
+            case CHECKING -> R.string.update_checking;
+            case PROXY -> R.string.download_retry_proxy;
+            case CURRENT -> R.string.update_current;
+            case AVAILABLE -> R.string.update_found;
+            case FAILED -> R.string.update_failed;
+        });
     }
 
     private LinearLayout section(LinearLayout parent,String title,int background) {
@@ -79,7 +124,7 @@ final class SettingsAbout {
     }
 
     private LinearLayout row(String name,HomeStyle.Symbol.Kind icon,int ink,HomeStyle.Symbol.Kind arrow,
-                             String detail,boolean emphasized,Runnable onClick) {
+                             boolean emphasized,Runnable onClick) {
         LinearLayout row=new LinearLayout(activity);
         row.setPadding(dp(14),dp(6),dp(14),dp(6));
         row.setMinimumHeight(dp(48));
@@ -99,7 +144,6 @@ final class SettingsAbout {
         }
         row.addView(text(name,14,emphasized?Color.WHITE:style.text,emphasized),
                 new LinearLayout.LayoutParams(0,-2,1));
-        if(detail!=null) row.addView(text(detail,13,style.muted,false));
         if(arrow!=null) row.addView(new HomeStyle.Symbol(activity,arrow,style,emphasized?Color.WHITE:style.muted),
                 dp(20),dp(20));
         if(onClick!=null) {

@@ -19,28 +19,40 @@ public class UpdateCheckerTest {
         UpdateCycle<String> cycle=new UpdateCycle<>();
         assertTrue(cycle.begin());
         assertFalse(cycle.begin());
-        cycle.completed(false);
+        cycle.completed(false,null);
         assertEquals(UpdateCycle.Phase.WAIT_VPN,cycle.phase());
         assertNull(cycle.nextVpn());
         cycle.network("vpn-1");
         assertEquals("vpn-1",cycle.nextVpn());
-        cycle.completed(false);
+        cycle.completed(false,"vpn-1");
         assertNull(cycle.nextVpn());
         cycle.network(null);
         assertNull(cycle.nextVpn());
         cycle.network("vpn-2");
         assertEquals("vpn-2",cycle.nextVpn());
-        cycle.completed(true);
+        cycle.completed(true,"vpn-2");
         cycle.network("vpn-3");
         assertNull(cycle.nextVpn());
     }
 
-    @Test public void directCheckWinsEvenIfVpnBecomesAvailableBeforeItFinishes() {
+    @Test public void successfulCheckDoesNotRetryWhenVpnBecomesAvailable() {
         UpdateCycle<String> cycle=new UpdateCycle<>();
         assertTrue(cycle.begin());
         cycle.network("verified");
         assertNull(cycle.nextVpn());
-        cycle.completed(true);
+        cycle.completed(true,null);
         assertNull(cycle.nextVpn());
+    }
+
+    @Test public void failedPrimaryVpnIsNotRetriedUntilThereIsANewNetworkOrManualCheck() {
+        UpdateCycle<String> cycle=new UpdateCycle<>();
+        assertTrue(cycle.begin());
+        cycle.network("already-active");
+        cycle.completed(false,"already-active");
+        assertNull(cycle.nextVpn());
+        assertTrue(cycle.begin());
+        cycle.network("new");
+        cycle.completed(false,"already-active");
+        assertEquals("new",cycle.nextVpn());
     }
 }

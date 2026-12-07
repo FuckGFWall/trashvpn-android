@@ -29,7 +29,7 @@ import java.time.format.DateTimeFormatterBuilder;
 import java.util.Base64;
 import javax.net.ssl.HttpsURLConnection;
 
-/** The two device slots are independent: enrolling MASQUE must never rotate the WG/AWG key. */
+/** Device slots are independent; enrollment never rotates another tunnel's key. */
 final class WarpRegistration {
     static final String HOST = "https://api.cloudflareclient.com/v0a4471/reg";
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -41,9 +41,21 @@ final class WarpRegistration {
         JSONObject call(String method, String suffix, String bearer, JSONObject request) throws Exception;
     }
 
-    static KeyStoreFile slot(Context c, boolean masque) {
-        return new KeyStoreFile(c, masque ? "device-masque.v2" : "device-wireguard.v2");
+    enum Device {
+        WIREGUARD("device-wireguard.v2","wg"),
+        MASQUE("device-masque.v2","masque"),
+        OUTER("device-warp-outer.v1","wg-outer"),
+        WIREGUARD_V6("device-wireguard-ipv6.v1","wg-ipv6"),
+        MASQUE_V6("device-masque-ipv6.v1","masque-ipv6");
+        final String file, flag;
+        Device(String file,String flag) { this.file=file; this.flag=flag; }
+        boolean masque() { return this==MASQUE || this==MASQUE_V6; }
+        Device ipv6Upgrade() { return masque()?MASQUE_V6:WIREGUARD_V6; }
     }
+    static KeyStoreFile slot(Context c, boolean masque) {
+        return slot(c,masque?Device.MASQUE:Device.WIREGUARD);
+    }
+    private static KeyStoreFile slot(Context c,Device device) { return new KeyStoreFile(c,device.file); }
 
     enum Step {
         DEVICE(R.string.registration_device_stage),
@@ -56,8 +68,13 @@ final class WarpRegistration {
     interface Progress { void update(Step step,int title); }
 
     static synchronized TunnelIdentity register(Context context, boolean masque, Progress progress) throws Exception {
+        return register(context,masque?Device.MASQUE:Device.WIREGUARD,progress);
+    }
+
+    static synchronized TunnelIdentity register(Context context,Device device, Progress progress) throws Exception {
+        boolean masque=device.masque();
         Instant acceptedAt=EnrollmentConsent.enrollmentStartedAt(context);
-        KeyStoreFile file = slot(context, masque);
+        KeyStoreFile file=slot(context,device);
         Network network = context.getSystemService(ConnectivityManager.class).getActiveNetwork();
         TunnelIdentity identity = provision(masque, new Store() {
             public JSONObject read() throws Exception { return file.exists() ? file.readRecord() : null; }
@@ -68,24 +85,75 @@ final class WarpRegistration {
                     proxy -> request(network, proxy, method, suffix, bearer, request));
         }, progress);
         context.getSharedPreferences("enrolled", Context.MODE_PRIVATE).edit()
-                .putBoolean(masque ? "masque" : "wg", true).apply();
+                .putBoolean(device.flag,true).putBoolean(device.flag+".v6",identity.hasIpv6()).apply();
         return identity;
     }
 
     static boolean available(Context c, boolean masque) {
-        return slot(c, masque).exists() && c.getSharedPreferences("enrolled", Context.MODE_PRIVATE)
-                .getBoolean(masque ? "masque" : "wg", false);
+        return available(c,masque?Device.MASQUE:Device.WIREGUARD);
+    }
+    static boolean available(Context c,Device device) {
+        return slot(c,device).exists() && c.getSharedPreferences("enrolled",Context.MODE_PRIVATE)
+                .getBoolean(device.flag,false);
+    }
+    static boolean available(Context c,WarpProfile.Protocol protocol) {
+        return available(c,protocol,IpFamily.V4);
+    }
+    static boolean available(Context c,WarpProfile.Protocol protocol,IpFamily family) {
+        if (!family.supported(protocol)) return false;
+        Device base=baseDevice(protocol);
+        return (family==IpFamily.V4?available(c,base):
+                available6(c,base)||available6(c,base.ipv6Upgrade()))
+                && (protocol!=WarpProfile.Protocol.WWARP || available(c,Device.OUTER));
+    }
+
+    private static boolean available6(Context c,Device device) {
+        return available(c,device) && c.getSharedPreferences("enrolled",Context.MODE_PRIVATE)
+                .getBoolean(device.flag+".v6",false);
+    }
+
+    private static Device baseDevice(WarpProfile.Protocol protocol) {
+        return protocol==WarpProfile.Protocol.MASQUE?Device.MASQUE:Device.WIREGUARD;
+    }
+
+    static Device ipv6Device(Context c,WarpProfile.Protocol protocol) {
+        if (!IpFamily.V6.supported(protocol)) throw new IllegalArgumentException("Invalid IPv6 protocol");
+        Device base=baseDevice(protocol), upgrade=base.ipv6Upgrade();
+        if (available6(c,base)) return base;
+        // A ready legacy record has no bearer and cannot retrieve its assigned IPv6 address.
+        // Never rotate that working IPv4 identity or clear its cache to enable IPv6.
+        return available(c,base)||slot(c,upgrade).exists()?upgrade:base;
+    }
+
+    static final class MissingIpv6 extends IOException {}
+    static Device[] devices(WarpProfile.Protocol protocol) {
+        return switch (protocol) {
+            case WWARP -> new Device[]{Device.WIREGUARD,Device.OUTER};
+            case MASQUE -> new Device[]{Device.MASQUE};
+            default -> new Device[]{Device.WIREGUARD};
+        };
     }
 
     static TunnelIdentity identity(Context c,WarpProfile.Protocol protocol) throws Exception {
-        boolean masque=protocol==WarpProfile.Protocol.MASQUE;
-        return ready(slot(c,masque).readRecord(),masque);
+        return identity(c,protocol,IpFamily.V4);
+    }
+
+    static TunnelIdentity identity(Context c,WarpProfile.Protocol protocol,IpFamily family) throws Exception {
+        if (protocol==WarpProfile.Protocol.WWARP) throw new IllegalArgumentException("Two WARP identities required");
+        if (family==IpFamily.V4) return identity(c,baseDevice(protocol));
+        if (!available(c,protocol,family)) throw new MissingIpv6();
+        TunnelIdentity id=identity(c,ipv6Device(c,protocol));
+        if (!id.hasIpv6()) throw new MissingIpv6();
+        return id;
+    }
+    static TunnelIdentity identity(Context c,Device device) throws Exception {
+        return ready(slot(c,device).readRecord(),device.masque());
     }
 
     static TunnelIdentity ready(JSONObject record, boolean masque) throws Exception {
         if (!"ready".equals(record.getString("state"))) throw new IOException("Pending enrollment");
         TunnelIdentity id = new TunnelIdentity(masque, record.getString("private"), record.getString("peer"),
-                record.getString("ip"), record.optString("reserved"));
+                record.getString("ip"), record.optString("ipv6"), record.optString("reserved"));
         byte[] peer = Base64.getDecoder().decode(id.peerKey);
         if (masque) {
             SubjectPublicKeyInfo spki = SubjectPublicKeyInfo.getInstance(peer);
@@ -149,6 +217,7 @@ final class WarpRegistration {
         JSONObject result = new JSONObject().put("state", "ready").put("private", record.getString("private"))
                 .put("peer", record.getString("peer")).put("ip", record.getString("ip"))
                 .put("reserved", record.optString("reserved"));
+        if (record.has("ipv6")) result.put("ipv6",record.getString("ipv6"));
         progress.update(Step.SAVE,R.string.save_credentials);
         TunnelIdentity checked = ready(result, masque);
         store.save(result);
@@ -157,7 +226,8 @@ final class WarpRegistration {
 
     private static void captureConfig(JSONObject record, JSONObject response, boolean masque) throws Exception {
         JSONObject config = response.getJSONObject("config");
-        String ip = config.getJSONObject("interface").getJSONObject("addresses").getString("v4");
+        JSONObject addresses=config.getJSONObject("interface").getJSONObject("addresses");
+        String ip=addresses.getString("v4");
         if (ip.endsWith("/32")) ip = ip.substring(0, ip.length()-3);
         String peer = config.getJSONArray("peers").getJSONObject(0).getString("public_key").trim();
         if (masque && peer.startsWith("-----BEGIN PUBLIC KEY-----")) {
@@ -169,6 +239,16 @@ final class WarpRegistration {
         record.put("ip", TunnelIdentity.ipv4(ip))
               .put("peer", peer)
               .put("reserved", config.optString("client_id", ""));
+        String ipv6=addresses.optString("v6","").trim();
+        if (!ipv6.isEmpty()) record.put("ipv6",assignedIpv6(ipv6));
+    }
+    private static String assignedIpv6(String value) {
+        int slash=value.indexOf('/');
+        if (slash<0) return TunnelIdentity.globalIpv6(value);
+        String length=value.substring(slash+1);
+        if (!length.matches("0|[1-9][0-9]{0,2}") || Integer.parseInt(length)>128)
+            throw new IllegalArgumentException("Invalid WARP IPv6 prefix");
+        return TunnelIdentity.globalIpv6(value.substring(0,slash));
     }
     private static String b64(byte[] b) { return Base64.getEncoder().encodeToString(b); }
     static final class StatusError extends IOException {

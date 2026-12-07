@@ -2,45 +2,47 @@ package com.leo.trashvpn;
 
 import android.content.Context;
 import android.content.pm.PackageManager;
-import android.net.ConnectivityManager;
 import android.net.Network;
-import android.net.NetworkCapabilities;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 
 import java.io.IOException;
+import java.io.FilterInputStream;
 import java.io.InputStream;
-import java.net.Proxy;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashSet;
 import java.util.Set;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import javax.net.ssl.HttpsURLConnection;
 
-/** All routing decisions/state live on the main thread; only fixed public HTTPS requests run off-thread. */
+/** Main-thread check state and a bounded, off-thread request to the public release API. */
 final class UpdateChecker {
     static final String DOWNLOAD="https://itmanager.top/download.html";
-    private static final String API="https://api.github.com/repos/FuckGFWall/trashvpn-android/releases/latest";
+    private static final String API="https://"+RoutingRuleProxy.API_HOST+"/repos/FuckGFWall/trashvpn-android/releases/latest";
     private static final long CHECK_INTERVAL=TimeUnit.HOURS.toMillis(4);
+    private static final int TRANSFER_BUDGET=30_000;
+    static boolean suspendedForInstrumentation; // main thread
     private static UpdateChecker instance;
     private final Context app;
-    private final ConnectivityManager connectivity;
+    private final DownloadRoutes<Network> routes;
     private final Handler main=new Handler(Looper.getMainLooper());
-    private final ExecutorService io=Executors.newSingleThreadExecutor();
     private final UpdateCycle<Network> cycle=new UpdateCycle<>();
     private final Set<Runnable> observers=new LinkedHashSet<>();
     private long nextCheck;
     private String latest;
+    enum Phase {
+        IDLE, CHECKING, PROXY, CURRENT, AVAILABLE, FAILED;
+        boolean busy() { return this==CHECKING || this==PROXY; }
+    }
+    private Phase phase=Phase.IDLE;
 
     private UpdateChecker(Context context) {
         app=context.getApplicationContext();
-        connectivity=app.getSystemService(ConnectivityManager.class);
+        routes=DownloadRoutes.system(app);
     }
 
     static UpdateChecker get(Context context) {
@@ -56,59 +58,63 @@ final class UpdateChecker {
     void observe(Runnable observer) { observers.add(observer); }
     void unobserve(Runnable observer) { observers.remove(observer); }
     String availableTag() { return latest; }
+    Phase phase() { return phase; }
 
     void onForeground(Network verifiedTunnel) {
         cycle.network(verifiedTunnel);
-        long now=SystemClock.elapsedRealtime();
-        if(now>=nextCheck && cycle.begin()) {
-            nextCheck=now+CHECK_INTERVAL;
-            request(null,verifiedTunnel!=null);
-        } else retry();
+        if(SystemClock.elapsedRealtime()>=nextCheck && begin()) return;
+        retry();
+    }
+    void checkNow() { begin(); }
+    private boolean begin() {
+        if(suspendedForInstrumentation || !cycle.begin()) return false;
+        nextCheck=SystemClock.elapsedRealtime()+CHECK_INTERVAL;
+        request(null);
+        return true;
     }
 
-    private void retry() {
+    private boolean retry() {
+        if(suspendedForInstrumentation) return false;
         Network tunnel=cycle.nextVpn();
-        if(tunnel!=null) request(tunnel,false);
+        if(tunnel==null) return false;
+        request(tunnel);
+        return true;
     }
 
-    private void request(Network verifiedTunnel,boolean allowUnderlying) {
-        io.execute(()->{
+    private void request(Network requiredVpn) {
+        setPhase(Phase.CHECKING);
+        DownloadRoutes.submit(()->{
+            Network[] vpnUsed={null};
             try {
-                Network route=verifiedTunnel!=null?verifiedTunnel:directNetwork(allowUnderlying);
-                NetworkCapabilities caps=route==null?null:connectivity.getNetworkCapabilities(route);
-                if(caps==null || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)!=(verifiedTunnel!=null))
-                    throw new IOException("Required network unavailable");
-                String tag=ReleaseVersion.newerTag(installedVersion(),fetch(route));
-                main.post(()->finished(true,tag));
+                String installed=installedVersion();
+                String tag=routes.transfer(SystemClock.elapsedRealtime()+TRANSFER_BUDGET,()->false,requiredVpn,
+                        used->vpnUsed[0]=used,()->main.post(()->setPhase(Phase.PROXY)),attempt->{
+                            String newer=ReleaseVersion.newerTag(installed,fetch(attempt));
+                            Log.i("TrashVPN","Release check "+attempt.name()+" succeeded");
+                            return newer;
+                        },null);
+                main.post(()->finished(true,tag,vpnUsed[0]));
             } catch(IOException | RuntimeException e) {
-                Log.d("TrashVPN","Update check "+(verifiedTunnel==null?"direct":"VPN")+" failed: "+e.getClass().getSimpleName());
-                main.post(()->finished(false,null));
+                Log.d("TrashVPN","Release check failed: "+e.getClass().getSimpleName());
+                main.post(()->finished(false,null,vpnUsed[0]));
             }
         });
     }
 
-    private void finished(boolean success,String tag) {
-        cycle.completed(success);
-        if(success && !java.util.Objects.equals(latest,tag)) {
+    private void finished(boolean success,String tag,Network usedVpn) {
+        cycle.completed(success,usedVpn);
+        if(success) {
             latest=tag;
-            for(Runnable observer:observers.toArray(new Runnable[0])) observer.run();
+            setPhase(tag==null?Phase.CURRENT:Phase.AVAILABLE);
+        } else if(!retry()) {
+            // A failed retry must not hide an already-discovered release.
+            setPhase(Phase.FAILED);
         }
-        retry();
     }
 
-    @SuppressWarnings("deprecation") // Look up an underlying network only if our own VPN is already verified.
-    private Network directNetwork(boolean allowUnderlying) {
-        Network active=connectivity.getActiveNetwork();
-        if(active!=null && direct(connectivity.getNetworkCapabilities(active))) return active;
-        // Do not bypass a VPN belonging to another application.
-        if(!allowUnderlying) return null;
-        for(Network network:connectivity.getAllNetworks())
-            if(direct(connectivity.getNetworkCapabilities(network))) return network;
-        return null;
-    }
-    private static boolean direct(NetworkCapabilities caps) {
-        return caps!=null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-                && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+    private void setPhase(Phase value) {
+        phase=value;
+        for(Runnable observer:observers.toArray(new Runnable[0])) observer.run();
     }
 
     private String installedVersion() throws IOException {
@@ -116,17 +122,17 @@ final class UpdateChecker {
         catch(PackageManager.NameNotFoundException e) { throw new IOException("Version unavailable",e); }
     }
 
-    private static String fetch(Network network) throws IOException {
-        HttpsURLConnection connection=(HttpsURLConnection)network.openConnection(new URL(API),Proxy.NO_PROXY);
+    private static String fetch(DownloadRoutes.Attempt<Network> attempt) throws IOException {
+        HttpsURLConnection connection=DownloadRoutes.open(attempt,new URL(API),6000);
         try {
-            connection.setInstanceFollowRedirects(false);
-            connection.setConnectTimeout(6000);
-            connection.setReadTimeout(6000);
-            connection.setUseCaches(false);
             connection.setRequestProperty("Accept","application/vnd.github+json");
-            connection.setRequestProperty("User-Agent","TrashVPN-Android");
             if(connection.getResponseCode()!=200) throw new IOException("GitHub release unavailable");
-            try(InputStream in=connection.getInputStream()) {
+            try(InputStream in=new FilterInputStream(connection.getInputStream()) {
+                @Override public int read(byte[] bytes,int off,int count) throws IOException {
+                    attempt.check();
+                    return super.read(bytes,off,count);
+                }
+            }) {
                 return new String(KeyStoreFile.readBounded(in,256*1024),StandardCharsets.UTF_8);
             }
         } finally { connection.disconnect(); }

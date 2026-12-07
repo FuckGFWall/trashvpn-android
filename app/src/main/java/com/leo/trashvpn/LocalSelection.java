@@ -31,42 +31,73 @@ final class LocalSelection {
     static { TIMER.setRemoveOnCancelPolicy(true); }
 
     static WarpProbe.Result trace(int port,boolean handshakeOnly,int timeoutMs,AtomicBoolean cancel) throws IOException {
+        return trace(port,HOST,handshakeOnly,timeoutMs,cancel);
+    }
+
+    static WarpProbe.Result trace(int port,IpFamily family,boolean handshakeOnly,int timeoutMs,AtomicBoolean cancel)
+            throws IOException {
+        try (Socket local=new Socket(Proxy.NO_PROXY)) {
+            return trace(local,new InetSocketAddress("127.0.0.1",port),family.traceHost,handshakeOnly,timeoutMs,cancel,family);
+        }
+    }
+
+    static WarpProbe.Result trace(int port,String host,boolean handshakeOnly,int timeoutMs,AtomicBoolean cancel) throws IOException {
+        try (Socket local=new Socket(Proxy.NO_PROXY)) {
+            return trace(local,new InetSocketAddress("127.0.0.1",port),host,handshakeOnly,timeoutMs,cancel,IpFamily.V4);
+        }
+    }
+
+    static WarpProbe.Result trace(Socket socket,InetSocketAddress target,String host,boolean handshakeOnly,
+                                   int timeoutMs,AtomicBoolean cancel,IpFamily family) throws IOException {
         long start = SystemClock.elapsedRealtime();
+        return withTls(socket,target,host,timeoutMs,cancel,tls->{
+            if (handshakeOnly) return new WarpProbe.Result(TraceResult.UNRECOGNIZED,SystemClock.elapsedRealtime()-start);
+            String get="GET /cdn-cgi/trace HTTP/1.0\r\nHost: "+host+"\r\nConnection: close\r\nCache-Control: no-cache\r\n\r\n";
+            tls.getOutputStream().write(get.getBytes(StandardCharsets.US_ASCII));
+            String response=new String(KeyStoreFile.readBounded(tls.getInputStream(),32768),StandardCharsets.US_ASCII);
+            return WarpProbe.Result.fromTrace(traceBody(response),SystemClock.elapsedRealtime()-start,family);
+        });
+    }
+
+    interface TlsRead<T> { T run(SSLSocket tls) throws IOException; }
+
+    static <T> T withTls(int port,String host,int timeoutMs,AtomicBoolean cancel,TlsRead<T> read) throws IOException {
+        try (Socket local=new Socket(Proxy.NO_PROXY)) {
+            return withTls(local,new InetSocketAddress("127.0.0.1",port),host,timeoutMs,cancel,read);
+        }
+    }
+    private static <T> T withTls(Socket socket,InetSocketAddress target,String host,int timeoutMs,
+                                AtomicBoolean cancel,TlsRead<T> read) throws IOException {
+        long start=SystemClock.elapsedRealtime();
         Thread caller=Thread.currentThread();
         if (cancel.get() || caller.isInterrupted()) throw new InterruptedIOException();
-        try (Socket local = new Socket(Proxy.NO_PROXY)) {
-            // SO_TIMEOUT alone resets for each read. Close the socket at the total attempt deadline.
-            AtomicBoolean timedOut=new AtomicBoolean();
-            ScheduledFuture<?> timer=TIMER.scheduleWithFixedDelay(()->{
-                boolean expired=SystemClock.elapsedRealtime()-start>=timeoutMs;
-                if (expired) timedOut.set(true);
-                if(cancel.get() || caller.isInterrupted() || expired)
-                    try { local.close(); } catch(IOException ignored) { }
-            },Math.min(timeoutMs,100),100,TimeUnit.MILLISECONDS);
-            try {
-                local.connect(new InetSocketAddress("127.0.0.1", port), Math.min(1500,timeoutMs));
-                local.setSoTimeout(timeoutMs);
-                SSLSocketFactory factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
-                try (SSLSocket tls = (SSLSocket) factory.createSocket(local, HOST, 443, true)) {
-                    tls.setSoTimeout(timeoutMs);
-                    SSLParameters params = tls.getSSLParameters();
-                    params.setEndpointIdentificationAlgorithm("HTTPS");
-                    params.setServerNames(Collections.singletonList(new SNIHostName(HOST)));
-                    tls.setSSLParameters(params);
-                    tls.startHandshake();
-                    if (handshakeOnly) return new WarpProbe.Result(TraceResult.UNRECOGNIZED, SystemClock.elapsedRealtime()-start);
-                    String get = "GET /cdn-cgi/trace HTTP/1.0\r\nHost: " + HOST + "\r\nConnection: close\r\nCache-Control: no-cache\r\n\r\n";
-                    tls.getOutputStream().write(get.getBytes(StandardCharsets.US_ASCII));
-                    String response = new String(KeyStoreFile.readBounded(tls.getInputStream(), 32768), StandardCharsets.US_ASCII);
-                    return WarpProbe.Result.fromTrace(traceBody(response),SystemClock.elapsedRealtime()-start);
-                }
-            } catch (IOException e) {
-                if (!timedOut.get()) throw e;
-                SocketTimeoutException timeout=new SocketTimeoutException("Trace probe deadline");
-                timeout.initCause(e);
-                throw timeout;
-            } finally { timer.cancel(false); }
-        }
+        // SO_TIMEOUT alone resets for each read. Close the socket at the total attempt deadline.
+        AtomicBoolean timedOut=new AtomicBoolean();
+        ScheduledFuture<?> timer=TIMER.scheduleWithFixedDelay(()->{
+            boolean expired=SystemClock.elapsedRealtime()-start>=timeoutMs;
+            if (expired) timedOut.set(true);
+            if(cancel.get() || caller.isInterrupted() || expired)
+                try { socket.close(); } catch(IOException ignored) { }
+        },Math.min(timeoutMs,100),100,TimeUnit.MILLISECONDS);
+        try {
+            socket.connect(target,Math.min(1500,timeoutMs));
+            socket.setSoTimeout(timeoutMs);
+            SSLSocketFactory factory=(SSLSocketFactory)SSLSocketFactory.getDefault();
+            try (SSLSocket tls=(SSLSocket)factory.createSocket(socket,host,443,true)) {
+                tls.setSoTimeout(timeoutMs);
+                SSLParameters params=tls.getSSLParameters();
+                params.setEndpointIdentificationAlgorithm("HTTPS");
+                params.setServerNames(Collections.singletonList(new SNIHostName(host)));
+                tls.setSSLParameters(params);
+                tls.startHandshake();
+                return read.run(tls);
+            }
+        } catch (IOException e) {
+            if (!timedOut.get()) throw e;
+            SocketTimeoutException timeout=new SocketTimeoutException("Trace probe deadline");
+            timeout.initCause(e);
+            throw timeout;
+        } finally { timer.cancel(false); }
     }
 
     static TraceResult parseReply(String response) throws IOException {
@@ -81,9 +112,15 @@ final class LocalSelection {
     }
 
     static String probeProfile(String base, int port) {
+        return probeProfile(base,port,IpFamily.V4);
+    }
+    static String probeProfile(String base,int port,IpFamily family) {
         if (port <= 0 || port > 65535) throw new IllegalArgumentException("Invalid port");
         return "listeners:\n  - name: trace-only\n    type: tunnel\n    listen: 127.0.0.1\n    port: " + port
-                + "\n    network: [tcp]\n    target: www.cloudflare.com:443\n    proxy: " + WarpProfile.PROXY + "\n" + base;
+                + "\n    network: [tcp]\n    target: "+listenerTarget(family)+"\n    proxy: " + WarpProfile.PROXY + "\n" + base;
+    }
+    static String listenerTarget(IpFamily family) {
+        return family==IpFamily.V4?family.traceTarget():"'"+family.traceTarget()+"'";
     }
 
     private static void check(AtomicBoolean cancel) throws InterruptedException {
@@ -97,12 +134,12 @@ final class LocalSelection {
         try (ServerSocket free = new ServerSocket(0,1,InetAddress.getByName("127.0.0.1"))) { port = free.getLocalPort(); }
         long[] samples;
         try (MihomoSession session = new MihomoSession()) {
-            if (!session.configureBefore(ctx,probeProfile(WarpProfile.render(p,ep,id,settings),port),deadline))
+            if (!session.configureBefore(ctx,probeProfile(WarpProfile.render(p,ep,id,settings),port,settings.family),deadline))
                 throw new SelectionVerification.BudgetReached();
             samples=SelectionVerification.measure(level,settings.probeMillis(),deadline,cancel,
                     SystemClock::elapsedRealtime,Thread::sleep,ms->{
                 try {
-                    WarpProbe.Result r = trace(port,false,ms,cancel);
+                    WarpProbe.Result r = trace(port,settings.family,false,ms,cancel);
                     if (r.marker.verified()) return Math.max(1,r.elapsedMs);
                 } catch (IOException e) {
                     DiagnosticLog.info(ctx,SELECTION,"Local trace failed: "+e.getClass().getSimpleName());
@@ -114,38 +151,48 @@ final class LocalSelection {
         return samples==null ? null : NodeSelection.Score.measured(ep,samples,System.currentTimeMillis());
     }
 
-    private static ScanJournal prepare(Context context,WarpProfile.Protocol p,ScanIntensity level,
+    private static ScanJournal prepare(Context context,WarpProfile.Protocol p,IpFamily family,ScanIntensity level,
                                        List<NodeSelection.Score> current,boolean resample) throws Exception {
         List<String> hints=new ArrayList<>();
         for(NodeSelection.Score score:current) hints.add(score.endpoint);
         for(ScanIntensity other:ScanIntensity.values()) if(level!=other)
-            for(NodeSelection.Score score:new SelectionCache(context,p,other).load()) hints.add(score.endpoint);
-        return ScanJournal.open(context,p,level,hints,resample);
+            for(NodeSelection.Score score:new SelectionCache(context,p,family,other).load()) hints.add(score.endpoint);
+        return ScanJournal.open(context,p,family,level,hints,resample);
     }
 
     static List<NodeSelection.Score> run(Context ctx, WarpProfile.Protocol p,
             ScanIntensity level, boolean resample, AtomicBoolean cancel, Progress ui) throws Exception {
+        return run(ctx,p,IpFamily.V4,level,resample,cancel,ui);
+    }
+    static List<NodeSelection.Score> run(Context ctx,WarpProfile.Protocol p,IpFamily family,
+            ScanIntensity level,boolean resample,AtomicBoolean cancel,Progress ui) throws Exception {
+        if (!family.supported(p)) throw new IllegalArgumentException("Unsupported address family");
+        if (p==WarpProfile.Protocol.WWARP)
+            return WarpChainSelection.run(ctx,WarpChain.Hops.load(ctx),level,resample,cancel,ui);
         // Do not spend the last second of the H3 budget on a new network request:
         // retiring the core profile and committing the resume cursor also take time.
         long deadline=SystemClock.elapsedRealtime()+level.seconds*1000L
-                -(p==WarpProfile.Protocol.MASQUE ? H3_CLEANUP_RESERVE_MS : 0);
+                -(p==WarpProfile.Protocol.MASQUE || family==IpFamily.V6 ? H3_CLEANUP_RESERVE_MS : 0);
         ui.show(Step.PREPARE,R.string.scan_load_history,new UiText(R.string.scan_continue_background),5);
-        TunnelIdentity id = WarpRegistration.identity(ctx,p);
-        SelectionCache cache = new SelectionCache(ctx,p,level);
-        NetworkSettings settings=NetworkSettings.load(ctx);
+        NetworkSettings.requireRoute(ctx,family);
+        TunnelIdentity id=WarpRegistration.identity(ctx,p,family);
+        SelectionCache cache=new SelectionCache(ctx,p,family,level);
+        NetworkSettings settings=NetworkSettings.load(ctx,family);
         List<NodeSelection.Score> old = cache.load();
         check(cancel);
-        ScanJournal state=prepare(ctx,p,level,old,resample);
+        ScanJournal state=prepare(ctx,p,family,level,old,resample);
         if(!state.pending.isEmpty())
             ui.show(Step.SCREEN,R.string.scan_resume_candidates,new UiText(0),12);
         DiagnosticLog.info(ctx,SELECTION,"SCAN "+p+" "+level.name()+" cursor="+state.cursor+" candidates="+state.plan.size()
-                +" samples="+level.samples+" timeout="+settings.probeSeconds+"s budget="+level.seconds+"s no-tun");
+                +" samples="+level.samples+" timeout="+settings.probeSeconds+"s budget="+level.seconds+"s "+family.label+" no-tun");
         List<NodeSelection.Score> passed=new ArrayList<>();
         int waves=0;
         while (SystemClock.elapsedRealtime()<deadline && passed.size()<level.goal) {
             check(cancel);
+            NetworkSettings.requireRoute(ctx,family);
             // Check already-qualified H3 candidates before spending more of the budget on speculative IPs.
-            if (state.pending.isEmpty() || (p!=WarpProfile.Protocol.MASQUE && waves==1 && state.cursor<state.plan.size())) {
+            if (state.pending.isEmpty() || (family==IpFamily.V4 && p!=WarpProfile.Protocol.MASQUE
+                    && waves==1 && state.cursor<state.plan.size())) {
                 if (state.cursor>=state.plan.size()) break;
                 int end=Math.min(state.cursor+level.workers(),state.plan.size());
                 List<String> wave=state.plan.subList(state.cursor,end);
@@ -154,6 +201,7 @@ final class LocalSelection {
                 List<String> fast=ProbeWave.run(ctx,p,id,wave,settings,deadline,cancel);
                 if(fast==null) break;
                 check(cancel);
+                NetworkSettings.requireRoute(ctx,family);
                 state.pending.addAll(fast);
                 state.cursor=end;
                 state.save();
@@ -168,6 +216,7 @@ final class LocalSelection {
             try { s=measure(ctx,p,id,ep,level,settings,deadline,cancel); }
             catch(SelectionVerification.BudgetReached e) { break; } // leave this node pending for the next run
             check(cancel);
+            NetworkSettings.requireRoute(ctx,family);
             old.removeIf(x -> x.endpoint.equals(ep));
             if (s!=null) {
                 old.add(s); passed.add(s);
@@ -184,7 +233,7 @@ final class LocalSelection {
         check(cancel);
         boolean goalMet=passed.size()>=level.goal;
         boolean exhausted=state.cursor==state.plan.size() && state.pending.isEmpty();
-        if (p==WarpProfile.Protocol.MASQUE && (goalMet || exhausted))
+        if ((family==IpFamily.V6 || p==WarpProfile.Protocol.MASQUE) && (goalMet || exhausted))
             state.finish();
         Collections.sort(passed);
         return passed;

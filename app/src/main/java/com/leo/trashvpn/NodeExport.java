@@ -26,11 +26,12 @@ final class NodeExport {
 
     static String render(WarpProfile.Protocol protocol,List<NodeSelection.Score> cached,Format format,
                          TunnelIdentity identity,NetworkSettings settings) throws JSONException {
+        if (protocol==WarpProfile.Protocol.WWARP) throw new IllegalArgumentException("A WARP chain needs its carrier");
         if(format!=Format.CLASH && protocol!=WarpProfile.Protocol.WG)
             throw new IllegalArgumentException("This export format supports WireGuard only");
         Set<String> endpoints=new LinkedHashSet<>();
         for(NodeSelection.Score score:cached)
-            if(NodeSelection.allowed(protocol,score.endpoint)) endpoints.add(score.endpoint);
+            if(NodeSelection.allowed(protocol,settings.family,score.endpoint)) endpoints.add(score.endpoint);
         if(endpoints.isEmpty()) return "";
         StringBuilder text=new StringBuilder();
         if(format==Format.CLASH) text.append("proxies:\n");
@@ -47,10 +48,22 @@ final class NodeExport {
         return format==Format.SING_BOX?new JSONObject().put("endpoints",singBox).toString(2):text.toString();
     }
 
+    static String renderChain(WarpChain.Path chain,List<NodeSelection.Score> cached,NetworkSettings settings) {
+        Set<String> endpoints=new LinkedHashSet<>();
+        for (NodeSelection.Score s:cached) if (s.desktop!=null && DesktopSelection.allowed(s.endpoint)) endpoints.add(s.endpoint);
+        if (endpoints.isEmpty()) return "";
+        int mtu=settings.effectiveMtu(0);
+        StringBuilder text=new StringBuilder("proxies:\n").append(chain.carrierYaml(mtu));
+        int index=0;
+        for (String ep:endpoints) text.append(chain.innerYaml(ep,
+                String.format(Locale.ROOT,"TrashVPN-GOOL-%02d",++index),settings,mtu));
+        return text.toString();
+    }
+
     private static String wireguardLink(String endpoint,String name,TunnelIdentity identity,NetworkSettings settings) {
         StringBuilder out=new StringBuilder("wireguard://").append(encode(identity.privateKey)).append('@').append(endpoint)
                 .append("?publickey=").append(encode(identity.peerKey))
-                .append("&address=").append(encode(identity.address+"/32"))
+                .append("&address=").append(encode(identityCidr(identity,settings.family)))
                 .append("&mtu=").append(settings.effectiveMtu(0))
                 .append("&dns=").append(encode(settings.outboundResolver()));
         if(!identity.clientId.isEmpty()) {
@@ -62,18 +75,21 @@ final class NodeExport {
 
     private static JSONObject singBoxEndpoint(String endpoint,String name,TunnelIdentity identity,NetworkSettings settings)
             throws JSONException {
-        int colon=endpoint.indexOf(':');
-        JSONObject peer=new JSONObject().put("address",endpoint.substring(0,colon))
-                .put("port",Integer.parseInt(endpoint.substring(colon+1))).put("public_key",identity.peerKey)
-                .put("allowed_ips",new JSONArray().put("0.0.0.0/0")).put("persistent_keepalive_interval",25);
+        IpEndpoint remote=IpEndpoint.parse(endpoint);
+        JSONObject peer=new JSONObject().put("address",remote.host())
+                .put("port",remote.port()).put("public_key",identity.peerKey)
+                .put("allowed_ips",new JSONArray().put(settings.family.allCidr())).put("persistent_keepalive_interval",25);
         if(!identity.clientId.isEmpty()) {
             JSONArray bytes=new JSONArray();
             for(byte value:Base64.getDecoder().decode(identity.clientId)) bytes.put(value&255);
             peer.put("reserved",bytes);
         }
         return new JSONObject().put("type","wireguard").put("tag",name).put("mtu",settings.effectiveMtu(0))
-                .put("address",new JSONArray().put(identity.address+"/32")).put("private_key",identity.privateKey)
+                .put("address",new JSONArray().put(identityCidr(identity,settings.family))).put("private_key",identity.privateKey)
                 .put("peers",new JSONArray().put(peer));
+    }
+    private static String identityCidr(TunnelIdentity id,IpFamily family) {
+        return id.address(family)+(family==IpFamily.V6?"/128":"/32");
     }
 
     private static String encode(String value) {

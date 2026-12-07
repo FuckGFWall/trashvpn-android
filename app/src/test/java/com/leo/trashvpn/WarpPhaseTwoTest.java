@@ -114,6 +114,7 @@ public class WarpPhaseTwoTest {
 
     @Test public void historyIsFilteredAndProtocolPoolsAreNotInterchangeable() {
         for (WarpProfile.Protocol p : WarpProfile.Protocol.values()) {
+            if (p==WarpProfile.Protocol.WWARP) continue; // The chain has its own target-plan tests.
             String hint=p.endpoints.get(1);
             List<String> found=NodeSelection.candidates(p,Arrays.asList("127.0.0.1:443",hint,hint),new Random(4),ScanIntensity.MEDIUM);
             assertEquals(hint,found.get(0));

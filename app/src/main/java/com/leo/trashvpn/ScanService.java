@@ -11,7 +11,8 @@ final class ScanService {
     static final class Job {
         final WarpProfile.Protocol protocol;
         final ScanIntensity level;
-        final boolean resample;
+        final IpFamily family;
+        final boolean resample, connectWhenReady;
         final AtomicBoolean cancel=new AtomicBoolean();
         LocalSelection.Step step=LocalSelection.Step.PREPARE;
         int title=R.string.scan_load_history;
@@ -21,7 +22,13 @@ final class ScanService {
             this(p,l,false);
         }
         Job(WarpProfile.Protocol p,ScanIntensity l,boolean resample) {
-            protocol=p; level=l; this.resample=resample;
+            this(p,l,resample,false);
+        }
+        Job(WarpProfile.Protocol p,ScanIntensity l,boolean resample,boolean connectWhenReady) {
+            this(p,IpFamily.V4,l,resample,connectWhenReady);
+        }
+        Job(WarpProfile.Protocol p,IpFamily family,ScanIntensity l,boolean resample,boolean connectWhenReady) {
+            protocol=p; this.family=family; level=l; this.resample=resample; this.connectWhenReady=connectWhenReady;
         }
         void progress(LocalSelection.Step next,int title,UiText detail,int percent) {
             // Verification may need more candidates. Show the extra screening within step 3.
@@ -42,28 +49,30 @@ final class ScanService {
     static void notifyUi() { if(observer!=null) observer.run(); }
     static void begin(Context ctx,Job j) {
         if(current!=null && !current.done) return;
+        RoutingRuleUpdates.yieldProxy();
         current=j;
         Context app=ctx.getApplicationContext();
         DiagnosticLog.info(app,SELECTION,"Preparing scan "+j.protocol+" / "+j.level);
         new Thread(()->{
-            int count=0; boolean error=false;
+            int count=0, error=0;
             try {
-                count=LocalSelection.run(app,j.protocol,j.level,j.resample,j.cancel,(step,title,detail,percent)->MAIN.post(()->{
+                count=LocalSelection.run(app,j.protocol,j.family,j.level,j.resample,j.cancel,(step,title,detail,percent)->MAIN.post(()->{
                     if(j.cancel.get() || j.done || j!=current) return;
                     j.progress(step,title,detail,percent);
                     notifyUi();
                 })).size();
             } catch(Exception | LinkageError e) {
-                error=true;
+                error=e instanceof NetworkSettings.NoIpv6Route?R.string.ipv6_network_required:R.string.scan_interrupted;
                 if(!j.cancel.get()) DiagnosticLog.warn(app,SELECTION,"Scan ended: "+e.getClass().getSimpleName());
             }
-            final int found=count; final boolean failed=error;
+            final int found=count, failed=error;
             MAIN.post(()->{
-                j.found=found; j.done=true; j.title=j.cancel.get()?R.string.scan_paused:failed?R.string.scan_interrupted:
+                j.found=found; j.done=true; j.title=j.cancel.get()?R.string.scan_paused:failed!=0?failed:
                         found>0?R.string.scan_finished:R.string.scan_no_nodes;
                 j.detail=new UiText(R.string.scan_progress_saved);
                 DiagnosticLog.info(app,SELECTION,(j.cancel.get()?"PAUSED ":found==0?"FAIL ":"SELECTED ")+j.protocol+" no-tun count="+found);
                 notifyUi();
+                if(found>0 && !j.cancel.get()) RoutingRuleUpdates.cacheReady(app);
             });
         },"warp-selection").start();
         notifyUi();

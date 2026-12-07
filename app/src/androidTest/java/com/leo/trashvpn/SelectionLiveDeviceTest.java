@@ -46,12 +46,14 @@ public class SelectionLiveDeviceTest {
                 .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                 .addTransportType(NetworkCapabilities.TRANSPORT_VPN).build(),callback);
         Map<WarpProfile.Protocol,List<NodeSelection.Score>> history=new EnumMap<>(WarpProfile.Protocol.class);
-        for (WarpProfile.Protocol p:WarpProfile.Protocol.values()) history.put(p,SelectionCache.loadAll(base,p));
+        List<WarpProfile.Protocol> standalone=Arrays.asList(
+                WarpProfile.Protocol.AWG,WarpProfile.Protocol.WG,WarpProfile.Protocol.MASQUE);
+        for (WarpProfile.Protocol p:standalone) history.put(p,SelectionCache.loadAll(base,p));
         List<String> failures=new ArrayList<>();
         try {
             // Start with the default tier so its live evidence is available first.
             for (ScanIntensity tier:Arrays.asList(ScanIntensity.MEDIUM,ScanIntensity.LOW,ScanIntensity.HIGH)) {
-                for (WarpProfile.Protocol p:WarpProfile.Protocol.values()) {
+                for (WarpProfile.Protocol p:standalone) {
                     assertFalse("A system VPN appeared during the audit",vpnSeen.get() || hasVpn(networks));
                     try {
                         List<NodeSelection.Score> checked=runCase(base,p,tier,history.get(p),vpnSeen);

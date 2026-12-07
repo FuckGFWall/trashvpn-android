@@ -7,18 +7,18 @@ import java.util.Locale;
 
 final class WarpProfile {
     static final String PROXY = "PHASE1-WARP";
-    static final String DNS = "198.18.0.2";
-    static final String TUN_ADDRESS = "198.18.0.1";
-    static final int PREFIX = 30;
+    static final String DNS = IpFamily.V4.tunDns;
 
     enum Protocol {
         AWG("8.35.211.66:880", "8.35.211.128:854", "8.35.211.113:854", "8.35.211.25:859"),
         WG("8.39.214.93:854", "8.39.214.182:854", "8.39.214.178:859", "8.39.125.29:854"),
-        MASQUE("162.159.199.2:8443", "162.159.199.2:8095");
+        MASQUE("162.159.199.2:8443", "162.159.199.2:8095"),
+        WWARP();
 
         final List<String> endpoints;
 
         Protocol(String... endpoints) { this.endpoints = Collections.unmodifiableList(Arrays.asList(endpoints)); }
+        List<String> seeds(IpFamily family) { return family==IpFamily.V4?endpoints:Ipv6Candidates.seeds(this); }
     }
 
     static String render(Protocol protocol, String endpoint, TunnelIdentity identity) {
@@ -26,9 +26,14 @@ final class WarpProfile {
     }
 
     static String render(Protocol protocol,String endpoint,TunnelIdentity identity,NetworkSettings settings) {
-        String common = """
+        return baseYaml(settings)+"rules:\n  - MATCH,"+PROXY+"\nproxies:\n"
+                + proxyYaml(protocol,endpoint,PROXY,identity,settings);
+    }
+
+    static String baseYaml(NetworkSettings settings) {
+        return String.format(Locale.ROOT,"""
                 mode: rule
-                ipv6: false
+                ipv6: %b
                 log-level: silent
                 allow-lan: false
                 find-process-mode: off
@@ -37,12 +42,7 @@ final class WarpProfile {
                   store-selected: false
                   store-fake-ip: false
                 %s
-                rules:
-                  - MATCH,PHASE1-WARP
-                proxies:
-                """;
-        return String.format(Locale.ROOT,common,dnsBlock(settings).trim())
-                + proxyYaml(protocol,endpoint,PROXY,identity,settings);
+                """,settings.family==IpFamily.V6,dnsBlock(settings).trim());
     }
 
     static String proxyYaml(Protocol protocol,String endpoint,String name,TunnelIdentity identity,NetworkSettings settings) {
@@ -50,24 +50,42 @@ final class WarpProfile {
     }
 
     static String proxyYaml(Protocol protocol,String endpoint,String name,TunnelIdentity identity,NetworkSettings settings,int handshakeSeconds) {
-        if (!NodeSelection.allowed(protocol, endpoint)) throw new IllegalArgumentException("Invalid WARP endpoint");
-        if (!name.matches("[A-Za-z0-9_.-]{1,64}")) throw new IllegalArgumentException("Invalid node name");
-        int separator = endpoint.indexOf(':');
-        String ip = endpoint.substring(0, separator);
-        String port = endpoint.substring(separator + 1);
+        if (protocol==Protocol.WWARP || !NodeSelection.allowed(protocol,settings.family,endpoint))
+            throw new IllegalArgumentException("Invalid standalone WARP endpoint");
+        return outboundYaml(protocol,endpoint,name,identity,settings.outboundResolver(),handshakeSeconds,
+                settings.family==IpFamily.V6?settings.effectiveMtu(0):0,null);
+    }
+
+    static String chainHopYaml(Protocol protocol,String endpoint,String name,TunnelIdentity identity,String dns,int mtu,String dialer) {
+        if (!WarpChain.wireGuard(protocol) || !DesktopSelection.allowed(endpoint) || mtu<=0
+                || (dialer!=null && !validName(dialer))) throw new IllegalArgumentException("Invalid WARP chain hop");
+        return outboundYaml(protocol,endpoint,name,identity,dns,0,mtu,dialer);
+    }
+
+    private static boolean validName(String name) { return name.matches("[A-Za-z0-9_.-]{1,64}"); }
+
+    private static String outboundYaml(Protocol protocol,String endpoint,String name,TunnelIdentity identity,
+                                       String dns,int handshakeSeconds,int mtu,String dialer) {
+        if (!validName(name)) throw new IllegalArgumentException("Invalid node name");
+        IpEndpoint peer=IpEndpoint.parse(endpoint);
+        IpFamily family=peer.family();
+        String ip=peer.host();
         String common = """
                   - name: %s
-                    ip: %s
                     udp: true
-                    remote-dns-resolve: true
-                    dns: ['%s']
                 """;
-        common=String.format(Locale.ROOT,common,name,identity.address,settings.outboundResolver());
+        common=String.format(Locale.ROOT,common,name);
+        common+=family==IpFamily.V6?"    ipv6: '"+identity.address(family)+"'\n    ip-version: ipv6\n"
+                :"    ip: "+identity.address(family)+"\n";
+        // Mihomo accepts an IPv6 literal as a DNS server without a port.
+        if (dns!=null) common+="    remote-dns-resolve: true\n    dns: ['"+dns+"']\n";
+        if (mtu>0) common+="    mtu: "+mtu+"\n";
+        if (dialer!=null) common+="    dialer-proxy: "+dialer+"\n";
         if (protocol == Protocol.MASQUE) {
             return common + String.format(Locale.ROOT, """
                     type: masque
                     server: %s
-                    port: %s
+                    port: %d
                     sni: consumer-masque.cloudflareclient.com
                     private-key: '%s'
                     public-key: '%s'
@@ -75,18 +93,18 @@ final class WarpProfile {
                     ip-stack:
                       mode: gvisor
                     handshake-timeout: %d
-                """, ip, port, identity.privateKey, identity.peerKey, handshakeSeconds);
+                """, ip, peer.port(), identity.privateKey, identity.peerKey, handshakeSeconds);
         }
         String wg = common + String.format(Locale.ROOT, """
                     type: wireguard
                     private-key: '%s'
                     peers:
                       - server: %s
-                        port: %s
+                        port: %d
                         public-key: '%s'
-                        allowed-ips: ['0.0.0.0/0']
+                        allowed-ips: ['%s']
                         persistent-keepalive: 25
-                """, identity.privateKey, ip, port, identity.peerKey) + identity.reservedYaml();
+                """, identity.privateKey, ip, peer.port(), identity.peerKey, family.allCidr()) + identity.reservedYaml();
         if (protocol == Protocol.WG) return wg;
         return wg + """
                     amnezia-wg-option:
@@ -105,6 +123,15 @@ final class WarpProfile {
 
     static String dnsBlock(NetworkSettings settings) {
         if (!settings.protectedDns()) return "dns:\n  enable: false\n";
+        if (settings.family==IpFamily.V6) return String.format(Locale.ROOT,"""
+                dns:
+                  enable: true
+                  ipv6: true
+                  enhanced-mode: redir-host
+                  default-nameserver: ['2606:4700:4700::1111']
+                  proxy-server-nameserver: ['2606:4700:4700::1111']
+                  nameserver: ['%s']
+                """,settings.upstream());
         return String.format(Locale.ROOT, """
                 dns:
                   enable: true

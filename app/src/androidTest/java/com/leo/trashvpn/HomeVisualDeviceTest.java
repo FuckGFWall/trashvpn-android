@@ -9,6 +9,9 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.os.SystemClock;
+import android.text.Spanned;
+import android.text.TextPaint;
+import android.text.style.CharacterStyle;
 import android.view.View;
 import android.view.ViewGroup;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
@@ -108,6 +111,45 @@ public class HomeVisualDeviceTest {
         });
     }
 
+    @Test public void progressCaptionStaysOneLineAndFadesOnlyWhenItOverflows() {
+        Instrumentation tester=InstrumentationRegistry.getInstrumentation();
+        tester.runOnMainSync(()->{
+            var context=tester.getTargetContext();
+            var caption=new HomeStyle.StatusLine(context,new HomeStyle(context,"light"));
+            caption.setLayoutParams(new ViewGroup.LayoutParams(-1,-2));
+            caption.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
+            float size=caption.getTextSize();
+            caption.setText("筛选完成");
+            int width=Math.round(135*context.getResources().getDisplayMetrics().density);
+            layoutCaption(caption,width);
+            int oneLineHeight=caption.getHeight();
+            assertEquals(0f,caption.getRightFadingEdgeStrength(),0f);
+
+            String longText="████████████████████████████████████";
+            caption.setText(longText);
+            layoutCaption(caption,width);
+            assertEquals(longText,caption.getText().toString());
+            assertEquals(oneLineHeight,caption.getHeight());
+            assertEquals(size,caption.getTextSize(),0f);
+            assertEquals(1,caption.getLineCount());
+            assertNull(caption.getEllipsize());
+            assertEquals(0f,caption.getLeftFadingEdgeStrength(),0f);
+            assertEquals(1f,caption.getRightFadingEdgeStrength(),0f);
+            assertTrue(Color.alpha(pixel(caption,.50f,.50f))>220);
+            assertTrue(Color.alpha(pixel(caption,.98f,.50f))<85);
+
+            layoutCaption(caption,(int)Math.ceil(caption.getPaint().measureText(longText))+8);
+            assertEquals(0f,caption.getRightFadingEdgeStrength(),0f);
+            assertEquals(oneLineHeight,caption.getHeight());
+        });
+    }
+
+    private static void layoutCaption(View caption,int width) {
+        caption.measure(View.MeasureSpec.makeMeasureSpec(width,View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0,View.MeasureSpec.UNSPECIFIED));
+        caption.layout(0,0,width,caption.getMeasuredHeight());
+    }
+
     @Test public void disconnectedDialGetsLighterFromTheCenterOut() {
         Instrumentation tester=InstrumentationRegistry.getInstrumentation();
         tester.runOnMainSync(()->{
@@ -138,6 +180,73 @@ public class HomeVisualDeviceTest {
             // Selection also sweeps the filled section before the registration marker.
             assertSweep(tester,track,55,HomeStyle.Track.Running.SELECT,.04f,.72f);
         } finally { tester.runOnMainSync(a::finish); }
+    }
+
+    @Test public void completedSelectionSweepsTheRoundedCardAndOnlyVpnLettersFadeOnConnection() {
+        assumeTrue(ValueAnimator.areAnimatorsEnabled());
+        Instrumentation tester=InstrumentationRegistry.getInstrumentation();
+        MainActivity a=(MainActivity)tester.startActivitySync(new Intent(tester.getTargetContext(),MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        var prefs=a.getSharedPreferences(NetworkSettings.PREFS,0);
+        boolean hadAuto=prefs.contains(NetworkSettings.AUTO_CONNECT);
+        boolean originalAuto=prefs.getBoolean(NetworkSettings.AUTO_CONNECT,false);
+        try {
+            tester.waitForIdleSync();
+            HomeStyle.Brand brand=a.findViewById(R.id.home_brand);
+            HomeStyle.ReadyCard card=a.findViewById(R.id.home_connection_card);
+            int ink=brand.getCurrentTextColor();
+            int[] cardBase={0};
+            float rimY=3*card.getResources().getDisplayMetrics().density/card.getHeight();
+            tester.runOnMainSync(()->{
+                Spanned name=(Spanned)brand.getText();
+                int suffix=name.length()-3;
+                assertEquals("VPN",name.subSequence(suffix,name.length()).toString());
+                assertEquals(0,name.getSpans(0,suffix,CharacterStyle.class).length);
+                assertEquals(ink,vpnInk(brand));
+                cardBase[0]=pixel(card,.50f,rimY);
+                prefs.edit().putBoolean(NetworkSettings.AUTO_CONNECT,false).apply();
+                var protocol=WarpProfile.Protocol.valueOf(prefs.getString("protocol","AWG"));
+                ScanService.Job scan=new ScanService.Job(protocol,IpFamily.parse(prefs.getString(NetworkSettings.FAMILY,null)),
+                        ScanIntensity.parse(prefs.getString("intensity",null)),false,false);
+                ScanService.current=scan;
+                ScanService.notifyUi();
+                scan.done=true;
+                scan.found=1;
+                scan.title=R.string.scan_finished;
+                ScanService.notifyUi();
+            });
+            await(tester,()->pixel(card,.50f,rimY)!=cardBase[0]);
+            SystemClock.sleep(1650);
+            tester.runOnMainSync(()->{
+                assertEquals(cardBase[0],pixel(card,.50f,rimY));
+                a.onVpnStatus(WarpVpnService.Status.connected(ExitLocation.UNKNOWN,null));
+                assertEquals(ink,vpnInk(brand));
+            });
+            await(tester,()->vpnInk(brand)==0xffff681b);
+            tester.runOnMainSync(()->{
+                assertEquals(ink,brand.getCurrentTextColor());
+                a.onVpnStatus(new WarpVpnService.Status(WarpVpnService.Stage.IDLE,R.string.disconnected,0));
+                assertEquals(0xffff681b,vpnInk(brand));
+            });
+            await(tester,()->vpnInk(brand)==ink);
+        } finally {
+            tester.runOnMainSync(()->{
+                ScanService.current=null;
+                var edit=prefs.edit();
+                if(hadAuto) edit.putBoolean(NetworkSettings.AUTO_CONNECT,originalAuto);
+                else edit.remove(NetworkSettings.AUTO_CONNECT);
+                edit.apply();
+                a.finish();
+            });
+        }
+    }
+
+    private static int vpnInk(HomeStyle.Brand brand) {
+        Spanned name=(Spanned)brand.getText();
+        CharacterStyle suffix=name.getSpans(name.length()-3,name.length(),CharacterStyle.class)[0];
+        TextPaint sample=new TextPaint();
+        suffix.updateDrawState(sample);
+        return sample.getColor();
     }
 
     private static void assertSweep(Instrumentation tester,HomeStyle.Track track,int percent,

@@ -18,6 +18,7 @@ public class ScanIntensityTest {
             assertArrayEquals(expected[l.ordinal()], new int[]{l.candidates, l.goal, l.samples, l.seconds});
             assertArrayEquals(limits[l.ordinal()],new int[]{l.workers(),l.poolSize()});
             for (WarpProfile.Protocol p : WarpProfile.Protocol.values()) for (int seed = 0; seed < 40; seed++) {
+                if (p==WarpProfile.Protocol.WWARP) continue; // Uses the desktop policy.
                 List<String> endpoints = NodeSelection.candidates(p, p.endpoints, new Random(seed), l);
                 assertEquals(l.candidates, endpoints.size());
                 assertEquals(endpoints.size(), new HashSet<>(endpoints).size());

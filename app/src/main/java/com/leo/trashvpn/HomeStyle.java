@@ -5,15 +5,22 @@ import android.content.Context;
 import android.content.res.Configuration;
 import android.graphics.*;
 import android.graphics.drawable.*;
+import android.text.SpannableString;
+import android.text.Spanned;
+import android.text.TextPaint;
+import android.text.style.CharacterStyle;
+import android.view.Gravity;
 import android.view.View;
 import android.view.animation.DecelerateInterpolator;
 import android.view.animation.LinearInterpolator;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 
 final class HomeStyle {
     static final String THEME_PREF="theme", DEFAULT_THEME="system";
     final boolean dark;
     final int background, card, tile, selected, text, muted, orange, tint, track, disabled;
-    final int ready, readyText;
+    final int ready, readyText, error, errorBackground;
     HomeStyle(Context context, String theme) {
         dark = "dark".equals(theme) || (!"light".equals(theme) &&
                 (context.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES);
@@ -29,6 +36,8 @@ final class HomeStyle {
         disabled = dark ? 0xff646467 : 0xff9c9ca4;
         ready = dark ? 0xff59ce91 : 0xff2ca36a;
         readyText = dark ? ready : 0xff1b7749;
+        error = dark ? 0xffff6b66 : 0xffbc2724;
+        errorBackground = dark ? 0xff3d2424 : 0xffffebeb;
     }
 
     static GradientDrawable shape(int color, float radius) {
@@ -40,7 +49,7 @@ final class HomeStyle {
 
     @android.annotation.SuppressLint("ViewConstructor") // Programmatic only: kind and palette are required.
     static final class Symbol extends View {
-        enum Kind { GEAR, SHIELD, GLOBE, DATACENTER, CHECK, BACK, NEXT, EXTERNAL,
+        enum Kind { GEAR, SHIELD, GLOBE, DATACENTER, CHECK, BACK, NEXT, EXTERNAL, RETRY,
             SHARE, PULSE, GITHUB, TELEGRAM, YOUTUBE, BRAND_X, HEART }
         final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path path = new Path();
@@ -59,6 +68,12 @@ final class HomeStyle {
             }
         }
         void checked(boolean checked) { marked=checked; invalidate(); }
+        void enlargeGear(boolean enlarged) {
+            int inset=enlarged?14:19;
+            if(gear==null || gear.getBounds().left==inset) return;
+            gear.setBounds(inset,inset,100-inset,100-inset);
+            invalidate();
+        }
         private void line(Canvas c, float x, float y, float endX, float endY) { c.drawLine(x,y,endX,endY,paint); }
         private void fill(int color) { paint.setStyle(Paint.Style.FILL); paint.setColor(color); }
         private void stroke(int color,float width) {
@@ -109,6 +124,10 @@ final class HomeStyle {
                 case EXTERNAL:
                     stroke(ink,7); line(c,25,75,74,26); line(c,38,26,74,26); line(c,74,26,74,62);
                     break;
+                case RETRY:
+                    stroke(ink,8); c.drawArc(18,18,82,82,45,310,false,paint);
+                    line(c,70,34,82,47); line(c,82,47,94,34);
+                    break;
                 case SHARE:
                     c.scale(.78f,.78f,50,50);
                     stroke(ink,5); line(c,31,47,63,29); line(c,31,53,63,71);
@@ -155,6 +174,143 @@ final class HomeStyle {
                     break;
             }
             c.restore();
+        }
+    }
+
+    @android.annotation.SuppressLint("ViewConstructor") // Programmatic only.
+    static final class StatusLine extends TextView {
+        StatusLine(Context context,HomeStyle style) {
+            super(context);
+            setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
+            setTextSize(14);
+            setTextColor(style.text);
+            setSingleLine(true);
+            setEllipsize(null);
+            setFadingEdgeLength(Math.round(24*getResources().getDisplayMetrics().density));
+            setHorizontalFadingEdgeEnabled(true);
+        }
+        @Override protected float getLeftFadingEdgeStrength() {
+            var line=getLayout();
+            return laidOutText() && line.getParagraphDirection(0)<0
+                    && line.getLineLeft(0)<getScrollX()-.5f?1f:0f;
+        }
+        @Override protected float getRightFadingEdgeStrength() {
+            var line=getLayout();
+            int width=getWidth()-getCompoundPaddingLeft()-getCompoundPaddingRight();
+            return laidOutText() && line.getParagraphDirection(0)>0
+                    && line.getLineRight(0)>getScrollX()+width+.5f?1f:0f;
+        }
+        private boolean laidOutText() {
+            return getWidth()>0 && getLayout()!=null && getLayout().getLineCount()==1;
+        }
+    }
+
+    @android.annotation.SuppressLint("ViewConstructor") // Programmatic only.
+    static final class Brand extends TextView {
+        private final HomeStyle style;
+        private int vpnInk, target;
+        private ValueAnimator motion;
+        Brand(Context context,HomeStyle style) {
+            super(context);
+            this.style=style;
+            vpnInk=target=style.text;
+            setTextSize(21);
+            setTypeface(Typeface.DEFAULT,Typeface.BOLD);
+            setTextColor(style.text);
+            SpannableString name=new SpannableString(context.getText(R.string.app_name));
+            if(name.toString().endsWith("VPN")) name.setSpan(new CharacterStyle() {
+                @Override public void updateDrawState(TextPaint paint) { paint.setColor(vpnInk); }
+            },name.length()-3,name.length(),Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            setText(name,BufferType.SPANNABLE);
+        }
+        void connected(boolean connected) {
+            int ink=connected?style.tint:style.text;
+            if(target==ink) return;
+            target=ink;
+            if(motion!=null) motion.cancel();
+            if(!isAttachedToWindow() || !ValueAnimator.areAnimatorsEnabled()) {
+                vpnInk=target;
+                invalidate();
+                return;
+            }
+            motion=ValueAnimator.ofArgb(vpnInk,target);
+            motion.setDuration(950);
+            motion.setInterpolator(new DecelerateInterpolator());
+            motion.addUpdateListener(a->{ vpnInk=(int)a.getAnimatedValue(); invalidate(); });
+            motion.start();
+        }
+        @Override protected void onDetachedFromWindow() {
+            if(motion!=null) motion.cancel();
+            vpnInk=target;
+            super.onDetachedFromWindow();
+        }
+    }
+
+    @android.annotation.SuppressLint("ViewConstructor") // Programmatic only.
+    static final class ReadyCard extends LinearLayout {
+        private final Paint light=new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Matrix transform=new Matrix();
+        private final LinearGradient gradient=new LinearGradient(-1,0,1,0,
+                new int[]{0x00ff9855,0xa8ff9b60,0xffffd7ae,0xa8ff9b60,0x00ff9855},null,Shader.TileMode.CLAMP);
+        private final float density;
+        private final ValueAnimator sweep=ValueAnimator.ofFloat(0,1);
+        private boolean pending;
+        private float position;
+
+        ReadyCard(Context context,HomeStyle style) {
+            super(context);
+            density=getResources().getDisplayMetrics().density;
+            int pad=Math.round(22*density);
+            setPadding(pad,pad,pad,pad);
+            setOrientation(VERTICAL);
+            setBackground(shape(style.card,25*density));
+            light.setStyle(Paint.Style.STROKE);
+            light.setShader(gradient);
+            sweep.setDuration(1600);
+            sweep.setInterpolator(new LinearInterpolator());
+            sweep.addUpdateListener(a->{ position=(float)a.getAnimatedValue(); invalidate(); });
+        }
+        void playReadySweep() {
+            pending=ValueAnimator.areAnimatorsEnabled();
+            if(isShown() && isAttachedToWindow() && getWindowVisibility()==VISIBLE) startPending();
+        }
+        private void startPending() {
+            if(!pending) return;
+            pending=false;
+            if(!ValueAnimator.areAnimatorsEnabled()) return;
+            position=0;
+            sweep.start();
+        }
+        void clearReadySweep() {
+            pending=false;
+            if(sweep.isStarted()) { sweep.cancel(); invalidate(); }
+        }
+        @Override public void onVisibilityAggregated(boolean visible) {
+            super.onVisibilityAggregated(visible);
+            if(visible) startPending();
+            else if(sweep.isStarted()) { sweep.cancel(); invalidate(); }
+        }
+        @Override protected void onDetachedFromWindow() {
+            clearReadySweep();
+            super.onDetachedFromWindow();
+        }
+        @Override protected void dispatchDraw(Canvas canvas) {
+            super.dispatchDraw(canvas);
+            if(!sweep.isRunning()) return;
+            float inset=3*density, radius=22*density;
+            float band=Math.min(66*density,getWidth()*.23f), slant=getHeight()*.24f;
+            float center=-band-slant+(getWidth()+2*(band+slant))*position;
+            if(getLayoutDirection()==View.LAYOUT_DIRECTION_RTL) center=getWidth()-center;
+            transform.setScale(band,1);
+            transform.postSkew(-.24f,0);
+            transform.postTranslate(center,0);
+            gradient.setLocalMatrix(transform);
+            light.setStrokeWidth(5*density);
+            light.setAlpha(57);
+            canvas.drawRoundRect(inset,inset,getWidth()-inset,getHeight()-inset,radius,radius,light);
+            light.setStrokeWidth(1.9f*density);
+            light.setAlpha(238);
+            canvas.drawRoundRect(inset,inset,getWidth()-inset,getHeight()-inset,radius,radius,light);
         }
     }
 

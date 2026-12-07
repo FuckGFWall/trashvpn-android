@@ -1,6 +1,14 @@
 package com.leo.trashvpn;
 
 import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.ColorFilter;
+import android.graphics.Paint;
+import android.graphics.PixelFormat;
+import android.graphics.RadialGradient;
+import android.graphics.Rect;
+import android.graphics.Shader;
 import android.graphics.drawable.ClipDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
@@ -31,12 +39,8 @@ final class IntensitySlider extends SeekBar {
         selected=initial;
         float density=getResources().getDisplayMetrics().density;
         setProgressDrawable(track(Math.round(5*density)));
-        int diameter=Math.round(22*density);
-        GradientDrawable thumb=new GradientDrawable();
-        thumb.setShape(GradientDrawable.OVAL);
-        thumb.setSize(diameter,diameter);
-        thumb.setColor(0xffffffff); // The hosting theme applies the orange thumb tint.
-        setThumb(thumb);
+        setThumbTintList(null);
+        setThumb(new WhiteThumb(density));
         setSaveEnabled(false); // A transient drag must not override the saved preference after recreation.
         setMax(STEP*(LEVELS.length-1));
         setKeyProgressIncrement(STEP);
@@ -54,6 +58,41 @@ final class IntensitySlider extends SeekBar {
                 select(cancelled?selected:nearestLevel(getProgress()));
             }
         });
+    }
+
+    private static final class WhiteThumb extends Drawable {
+        private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final int size;
+        private final float radius, offsetY, shadowRadius;
+        private Shader shadow;
+        private int alpha=255;
+        WhiteThumb(float density) {
+            size=Math.round(30*density);
+            radius=11*density;
+            offsetY=density;
+            shadowRadius=14*density;
+        }
+        @Override protected void onBoundsChange(Rect bounds) {
+            shadow=new RadialGradient(bounds.exactCenterX(),bounds.exactCenterY()+offsetY,shadowRadius,
+                    new int[]{0x50000000,0x49000000,0x25000000,0x00000000},
+                    new float[]{0,.68f,.81f,1},Shader.TileMode.CLAMP);
+        }
+        @Override public void draw(Canvas canvas) {
+            Rect bounds=getBounds();
+            float x=bounds.exactCenterX(), y=bounds.exactCenterY();
+            paint.setShader(shadow);
+            paint.setAlpha(alpha);
+            canvas.drawCircle(x,y+offsetY,shadowRadius,paint);
+            paint.setShader(null);
+            paint.setColor(Color.WHITE);
+            paint.setAlpha(alpha);
+            canvas.drawCircle(x,y,radius,paint);
+        }
+        @Override public int getIntrinsicWidth() { return size; }
+        @Override public int getIntrinsicHeight() { return size; }
+        @Override public void setAlpha(int alpha) { this.alpha=alpha; invalidateSelf(); }
+        @Override public void setColorFilter(ColorFilter filter) { paint.setColorFilter(filter); invalidateSelf(); }
+        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
     }
 
     @android.annotation.SuppressLint("RtlHardcoded") // SeekBar mirrors the entire drawable in RTL.

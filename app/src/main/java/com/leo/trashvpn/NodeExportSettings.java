@@ -27,8 +27,11 @@ final class NodeExportSettings {
     private final SharedPreferences preferences;
     private final TextView format, copy, count;
     private WarpProfile.Protocol protocol;
+    private IpFamily family=IpFamily.V4;
     private NodeExport.Format selected;
     private List<NodeSelection.Score> cached;
+    private WarpChain.Scope chainScope;
+    private ScanIntensity chainLevel;
     private boolean copying;
 
     NodeExportSettings(Activity activity,LinearLayout parent,HomeStyle style,WarpProfile.Protocol protocol) {
@@ -84,6 +87,10 @@ final class NodeExportSettings {
     }
 
     void refresh(WarpProfile.Protocol protocol) {
+        refresh(protocol,IpFamily.V4);
+    }
+    void refresh(WarpProfile.Protocol protocol,IpFamily family) {
+        this.family=family;
         if(this.protocol!=protocol) {
             this.protocol=protocol;
             selected=NodeExport.Format.CLASH;
@@ -92,13 +99,17 @@ final class NodeExportSettings {
                 catch(IllegalArgumentException ignored) { }
             }
         }
-        cached=SelectionCache.loadAll(activity,protocol);
+        if (protocol==WarpProfile.Protocol.WWARP) {
+            chainLevel=ScanIntensity.parse(preferences.getString("intensity",null));
+            chainScope=WarpChain.active(activity,chainLevel);
+            cached=SelectionCache.chain(activity,chainScope,chainLevel).load();
+        } else cached=SelectionCache.loadAll(activity,protocol,family);
         String info=activity.getResources().getQuantityString(R.plurals.node_export_count,cached.size(),cached.size());
         format.setText(activity.getString(R.string.settings_dropdown,selected.label));
         format.setEnabled(!copying);
         count.setText(info);
         boolean canCopy=!copying && !cached.isEmpty()
-                && WarpRegistration.available(activity,protocol==WarpProfile.Protocol.MASQUE);
+                && WarpRegistration.available(activity,protocol,family);
         copy.setEnabled(canCopy);
         copy.setTextColor(canCopy?style.orange:style.disabled);
     }
@@ -119,33 +130,40 @@ final class NodeExportSettings {
             if(protocol!=requested || copying) return false;
             selected=values[item.getItemId()];
             if(protocol==WarpProfile.Protocol.WG) preferences.edit().putString(PREF,selected.name()).apply();
-            refresh(protocol);
+            refresh(protocol,family);
             return true;
         });
         return menu;
     }
 
     private void copyNodes() {
-        refresh(protocol);
+        refresh(protocol,family);
         if(!copy.isEnabled()) return;
         copying=true;
         WarpProfile.Protocol requested=protocol;
+        IpFamily requestedFamily=family;
         NodeExport.Format as=selected;
+        WarpChain.Scope scope=chainScope;
+        ScanIntensity level=chainLevel;
         List<NodeSelection.Score> nodes=new ArrayList<>(cached);
         Context app=activity.getApplicationContext();
-        refresh(protocol);
+        refresh(protocol,family);
         new Thread(()->{
             String exported=null;
             try {
-                NetworkSettings settings=NetworkSettings.load(app);
-                exported=NodeExport.render(requested,nodes,as,WarpRegistration.identity(app,requested),settings);
+                NetworkSettings settings=NetworkSettings.load(app,requestedFamily);
+                exported=requested==WarpProfile.Protocol.WWARP
+                        ?NodeExport.renderChain(new WarpChain.Path(scope,WarpChain.Identities.load(app)),nodes,settings)
+                        :NodeExport.render(requested,nodes,as,WarpRegistration.identity(app,requested,requestedFamily),settings);
             } catch(Exception ignored) { /* Never log keys, link text or decryption errors. */ }
             String snapshot=exported;
             activity.runOnUiThread(()->{
                 copying=false;
                 if(activity.isDestroyed() || activity.isFinishing() || !copy.isAttachedToWindow()) return;
-                refresh(protocol);
-                if(protocol!=requested || !copy.isShown() || !activity.hasWindowFocus()) return;
+                refresh(protocol,family);
+                if(protocol!=requested || family!=requestedFamily || !copy.isShown() || !activity.hasWindowFocus()) return;
+                if(requested==WarpProfile.Protocol.WWARP
+                        && (level!=chainLevel || !java.util.Objects.equals(scope,chainScope))) return;
                 try {
                     if(snapshot==null || snapshot.isEmpty()) throw new IllegalStateException();
                     ClipData clip=ClipData.newPlainText(activity.getString(R.string.node_export),snapshot);

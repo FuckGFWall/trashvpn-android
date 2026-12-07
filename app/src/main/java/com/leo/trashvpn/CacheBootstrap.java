@@ -9,13 +9,15 @@ import java.util.Set;
 final class CacheBootstrap {
     static boolean suspendedForInstrumentation; // Set on the main thread by offline UI fixtures only.
     private final Set<String> attempted=new HashSet<>();
-    private static String key(WarpProfile.Protocol protocol,ScanIntensity level) {
+    static String key(WarpProfile.Protocol protocol,ScanIntensity level) {
         return protocol.name()+"/"+level.name();
     }
     boolean claim(WarpProfile.Protocol protocol,ScanIntensity level,boolean cached) {
-        return !cached && attempted.add(key(protocol,level));
+        return claim(key(protocol,level),cached);
     }
-    void mark(WarpProfile.Protocol protocol,ScanIntensity level) { attempted.add(key(protocol,level)); }
+    boolean claim(String key,boolean cached) { return !cached && attempted.add(key); }
+    void mark(WarpProfile.Protocol protocol,ScanIntensity level) { mark(key(protocol,level)); }
+    void mark(String key) { attempted.add(key); }
     ArrayList<String> save() { return new ArrayList<>(attempted); }
     void restore(List<String> keys) { if(keys!=null) attempted.addAll(keys); }
 }

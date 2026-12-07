@@ -13,10 +13,6 @@ import android.content.res.Configuration;
 import android.content.res.ColorStateList;
 import android.content.pm.PackageManager;
 import android.text.InputType;
-import android.text.SpannableString;
-import android.text.Spanned;
-import android.text.TextUtils;
-import android.text.style.ForegroundColorSpan;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.graphics.Typeface;
@@ -53,8 +49,10 @@ public final class MainActivity extends Activity {
     private static final int PREPARATION_STEPS=REGISTRATION_STEPS+LocalSelection.Step.values().length;
     private final WarpVpnService.Observer observer=this::onVpnStatus;
     private final CacheBootstrap bootstrap=new CacheBootstrap();
-    private final Runnable updateObserver=this::refreshUpdateNotice;
+    private final Runnable updateObserver=this::refreshAppUpdate;
+    private final Runnable routingObserver=this::renderRouting;
     private UpdateChecker updates;
+    private RoutingRuleUpdates routingUpdates;
     private SharedPreferences prefs;
     private final List<Draft> saveDrafts=new ArrayList<>();
     private final List<View> idleSettings=new ArrayList<>();
@@ -63,6 +61,7 @@ public final class MainActivity extends Activity {
     private ProtocolHandoff handoff;
     private WarpVpnService.Status vpn;
     private WarpProfile.Protocol pendingProtocol;
+    private IpFamily pendingFamily=IpFamily.V4;
     private ScanIntensity pendingLevel;
     private String pendingFixed;
     private boolean pendingStale;
@@ -72,12 +71,22 @@ public final class MainActivity extends Activity {
     private ValueAnimator pageMotion;
     private boolean sliding;
     private LinearLayout nodes, settingsForm;
-    private View protocolControl, dnsInput, dnsLeak;
+    private View chainOptions, appearanceOptions, dnsLeak;
+    private Dropdown familyControl, homeProtocol, homeRouting, routingCountry;
+    private TextView routingDate, routingMessage;
+    private SettingsTransferAction routingButton;
+    private ProgressBar routingProgress;
+    private EditText dnsInput;
+    private IpFamily editingDnsFamily;
+    private TextView intensityDescription, addressFamilyText, familyHint, mtuHint;
     private PowerDial power;
+    private HomeStyle.ReadyCard connectionCard;
+    private HomeStyle.Brand homeBrand;
     private HomeStyle.Track track;
     private TextView connectionState, progressTitle, progressDetail, scanAction, protocolText, stageLeft, stageRight;
     private TextView delayAction;
     private TextView updateNotice;
+    private SettingsAbout settingsAbout;
     private NodeExportSettings nodeExportSettings;
     private LinearLayout localMetadata, exitMetadata;
     private TextView exitCountry, exitDataCenter, exitLatency;
@@ -98,9 +107,11 @@ public final class MainActivity extends Activity {
         super.onCreate(saved);
         prefs=getSharedPreferences(NetworkSettings.PREFS,MODE_PRIVATE);
         updates=UpdateChecker.get(this);
+        routingUpdates=RoutingRuleUpdates.get(this);
         if (saved!=null) {
             settings=saved.getBoolean("settings");
             pendingProtocol=parseProtocol(saved.getString("pending"),null);
+            pendingFamily=IpFamily.parse(saved.getString("pendingFamily"));
             pendingLevel=ScanIntensity.parse(saved.getString("pendingLevel"));
             pendingFixed=saved.getString("pendingFixed");
             pendingStale=saved.getBoolean("pendingStale");
@@ -124,12 +135,15 @@ public final class MainActivity extends Activity {
         EnrollmentTask.observer=this::consume;
         NodeDiagnostics.observer=this::refresh;
         updates.observe(updateObserver);
+        refreshAppUpdate();
+        routingUpdates.observe(routingObserver);
     }
     @Override protected void onResume() {
         super.onResume();
         RecentsIcon.apply(this);
         visible=true;
         updates.onForeground(connected()?vpn.network:null);
+        routingUpdates.foreground();
         consume();
     }
     @Override protected void onPause() {
@@ -143,6 +157,7 @@ public final class MainActivity extends Activity {
         NodeDiagnostics.observer=null;
         WarpVpnService.unobserve(observer);
         updates.unobserve(updateObserver);
+        routingUpdates.unobserve(routingObserver);
         super.onStop();
     }
     @Override protected void onDestroy() {
@@ -154,6 +169,7 @@ public final class MainActivity extends Activity {
         super.onSaveInstanceState(out);
         out.putBoolean("settings",settings);
         if (pendingProtocol!=null) out.putString("pending",pendingProtocol.name());
+        out.putString("pendingFamily",pendingFamily.name());
         if (pendingLevel!=null) out.putString("pendingLevel",pendingLevel.name());
         out.putString("pendingFixed",pendingFixed);
         out.putBoolean("pendingStale",pendingStale);
@@ -173,11 +189,25 @@ public final class MainActivity extends Activity {
         return fallback;
     }
     private WarpProfile.Protocol protocol() { return parseProtocol(prefs.getString("protocol",null),WarpProfile.Protocol.AWG); }
+    private IpFamily family() { return family(protocol()); }
+    private IpFamily family(WarpProfile.Protocol p) {
+        IpFamily preferred=IpFamily.parse(prefs.getString(NetworkSettings.FAMILY,null));
+        return preferred.supported(p)?preferred:IpFamily.V4;
+    }
     private ScanIntensity level() { return ScanIntensity.parse(prefs.getString("intensity",null)); }
-    private String fixedKey() { return HotRoute.fixedKey(protocol()); }
-    private String fixed() { return prefs.getString(fixedKey(),null); }
+    private String fixedKey() {
+        return protocol()==WarpProfile.Protocol.WWARP?HotRoute.fixedKey(WarpChain.active(this,level()),level())
+                :HotRoute.fixedKey(protocol(),family());
+    }
+    private String fixed() {
+        String ep=prefs.getString(fixedKey(),null);
+        if (ep!=null && (protocol()==WarpProfile.Protocol.WWARP || family()==IpFamily.V6)
+                && new SelectionCache(this,protocol(),family(),level()).load()
+                .stream().noneMatch(s->s.endpoint.equals(ep))) return null;
+        return ep;
+    }
     private boolean registered(WarpProfile.Protocol p) {
-        return WarpRegistration.available(this,p==WarpProfile.Protocol.MASQUE);
+        return WarpRegistration.available(this,p,family(p));
     }
     private boolean registering() { return EnrollmentTask.current!=null && !EnrollmentTask.current.done; }
     private boolean scanning() { return ScanService.current!=null && !ScanService.current.done; }
@@ -186,6 +216,11 @@ public final class MainActivity extends Activity {
     private boolean connected() { return vpn!=null && vpn.stage==WarpVpnService.Stage.CONNECTED; }
     private boolean switchingNode() { return vpn!=null && vpn.stage==WarpVpnService.Stage.SWITCHING; }
     private boolean canPickNode() { return !NodeDiagnostics.running() && (!locked() || connected() && handoff==null); }
+    private boolean canChangeRoutingMode() {
+        // Scans probe nodes independently of the route policy used by a system VPN.
+        return canPickNode() || scanning() && !ScanService.current.cancel.get() && !registering()
+                && !vpnBusy() && !NodeDiagnostics.running() && handoff==null && pendingProtocol==null;
+    }
 
     private void page(boolean open) {
         if(settings==open) return;
@@ -234,6 +269,7 @@ public final class MainActivity extends Activity {
         Rect bounds=new Rect(0,0,settingsGear.getWidth(),settingsGear.getHeight());
         pages.offsetDescendantRectToMyCoords(settingsGear,bounds);
         movingGear=new HomeStyle.Symbol(this,HomeStyle.Symbol.Kind.GEAR,style);
+        movingGear.enlargeGear(connected()||switchingNode());
         movingGear.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         pages.getOverlay().add(movingGear);
         movingGear.layout(bounds.left,bounds.top,bounds.right,bounds.bottom);
@@ -270,7 +306,10 @@ public final class MainActivity extends Activity {
             if(!settings) {
                 pages.removeView(settingsPage); settingsPage=null; settingsForm=null;
                 saveDrafts.clear(); idleSettings.clear();
-                protocolControl=null; dnsInput=null; dnsLeak=null; updateNotice=null; nodeExportSettings=null;
+                chainOptions=null; appearanceOptions=null; intensityDescription=null;
+                dnsInput=null; dnsLeak=null; familyControl=null; familyHint=null; mtuHint=null;
+                routingCountry=null; routingDate=null; routingMessage=null; routingButton=null; routingProgress=null;
+                updateNotice=null; settingsAbout=null; nodeExportSettings=null;
             }
         }
     }
@@ -320,10 +359,17 @@ public final class MainActivity extends Activity {
             HomeStyle.Symbol back=icon(HomeStyle.Symbol.Kind.BACK,s(go_home),()->page(false));
             header.addView(back,dp(42),dp(48));
         }
-        TextView brand=text(settingsPage?s(R.string.settings):getString(R.string.app_name),21,style.text,true);
+        TextView brand;
+        if(settingsPage) brand=text(s(R.string.settings),21,style.text,true);
+        else {
+            homeBrand=new HomeStyle.Brand(this,style);
+            homeBrand.setId(R.id.home_brand);
+            brand=homeBrand;
+        }
         header.addView(brand,new LinearLayout.LayoutParams(0,-2,1));
         if(!settingsPage) {
             settingsGear=icon(HomeStyle.Symbol.Kind.GEAR,s(R.string.settings),()->page(true));
+            settingsGear.setId(R.id.home_settings);
             header.addView(settingsGear,dp(49),dp(49));
         }
         outer.addView(header,new LinearLayout.LayoutParams(-1,dp(60)));
@@ -343,7 +389,8 @@ public final class MainActivity extends Activity {
     }
 
     private void buildHome(LinearLayout body) {
-        LinearLayout state=card(22);
+        LinearLayout state=connectionCard=new HomeStyle.ReadyCard(this,style);
+        state.setId(R.id.home_connection_card);
         connectionState=text("",16,style.text,true);
         connectionState.setId(R.id.connection_state);
         connectionState.setGravity(Gravity.CENTER);
@@ -358,7 +405,7 @@ public final class MainActivity extends Activity {
         state.addView(power,dial);
 
         LinearLayout progress=row();
-        progressTitle=text("",14,style.text,false);
+        progressTitle=new HomeStyle.StatusLine(this,style);
         progressTitle.setId(R.id.preparation_status);
         progressTitle.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         progress.addView(progressTitle,new LinearLayout.LayoutParams(0,-2,1));
@@ -391,19 +438,36 @@ public final class MainActivity extends Activity {
         localMetadata=row();
         protocolText=text("",14,style.muted,false);
         localMetadata.addView(metadataItem(HomeStyle.Symbol.Kind.SHIELD,protocolText),new LinearLayout.LayoutParams(0,-2,1));
-        localMetadata.addView(text("IPv4",14,style.muted,false));
+        addressFamilyText=text("",14,style.muted,false);
+        addressFamilyText.setId(R.id.home_address_family);
+        localMetadata.addView(addressFamilyText);
         add(metadata,localMetadata,0);
         exitMetadata=row();
         exitCountry=text("",12,style.muted,false);
+        exitCountry.setId(R.id.exit_country);
         exitDataCenter=text("",12,style.muted,false);
-        exitLatency=text("",12,style.dark?style.text:android.graphics.Color.BLACK,false);
+        exitDataCenter.setId(R.id.exit_data_center);
+        exitLatency=text("",12,style.muted,false);
         exitLatency.setId(R.id.exit_latency);
-        addExitItem(HomeStyle.Symbol.Kind.GLOBE,exitCountry,.85f,true);
-        addExitItem(HomeStyle.Symbol.Kind.DATACENTER,exitDataCenter,1.18f,true);
-        addExitItem(HomeStyle.Symbol.Kind.PULSE,exitLatency,1f,false);
+        addExitItem(HomeStyle.Symbol.Kind.GLOBE,exitCountry);
+        addExitItem(HomeStyle.Symbol.Kind.DATACENTER,exitDataCenter);
+        addExitItem(HomeStyle.Symbol.Kind.PULSE,exitLatency);
         add(metadata,exitMetadata,0);
         add(state,metadata,19);
         add(body,state,0);
+
+        LinearLayout pickers=row();
+        pickers.setGravity(Gravity.CENTER);
+        RoutingPolicy policy=RoutingPolicy.load(prefs);
+        homeRouting=createDropdown(s(routing),policy.mode().ordinal(),new String[]{s(route_global),s(route_split)},
+                i->changeRoutingMode(RoutingPolicy.Mode.values()[i]),true);
+        homeProtocol=createDropdown(s(home_protocol),protocol().ordinal(),new String[]{"AWG","WireGuard","MASQUE","WARP-in-WARP"},
+                i->switchProtocol(WarpProfile.Protocol.values()[i]),true);
+        homeRouting.row.setId(R.id.home_routing);
+        homeProtocol.row.setId(R.id.home_protocol);
+        addPickerSlot(pickers,homeRouting.row);
+        addPickerSlot(pickers,homeProtocol.row);
+        add(body,pickers,14);
 
         LinearLayout choices=card(19);
         LinearLayout choiceHeader=row();
@@ -418,11 +482,17 @@ public final class MainActivity extends Activity {
         add(choices,choiceHeader,0);
         nodes=column();
         add(choices,nodes,12);
-        add(body,choices,20);
+        add(body,choices,14);
         nodeEntries=new ArrayList<>();
         nodeRows.clear();
         delayBadges.clear();
         paintedSelection=null; paintedAutomatic=null;
+    }
+
+    private void addPickerSlot(LinearLayout parent,View capsule) {
+        FrameLayout slot=new FrameLayout(this);
+        slot.addView(capsule,new FrameLayout.LayoutParams(-2,-2,Gravity.CENTER));
+        parent.addView(slot,new LinearLayout.LayoutParams(0,-1,1f));
     }
 
     private LinearLayout metadataItem(HomeStyle.Symbol.Kind kind,TextView value) {
@@ -434,32 +504,45 @@ public final class MainActivity extends Activity {
         return item;
     }
 
-    private void addExitItem(HomeStyle.Symbol.Kind kind,TextView value,float weight,boolean spaced) {
+    private void addExitItem(HomeStyle.Symbol.Kind kind,TextView value) {
         LinearLayout item=row();
-        item.addView(new HomeStyle.Symbol(this,kind,style),dp(15),dp(15));
-        LinearLayout.LayoutParams label=new LinearLayout.LayoutParams(0,-2,1);
-        label.setMarginStart(dp(4));
+        item.setGravity(Gravity.CENTER);
+        HomeStyle.Symbol symbol=new HomeStyle.Symbol(this,kind,style);
+        symbol.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        item.addView(symbol,dp(15),dp(15));
+        LinearLayout.LayoutParams label=new LinearLayout.LayoutParams(-2,-2);
+        label.setMarginStart(dp(5));
         item.addView(value,label);
-        LinearLayout.LayoutParams column=new LinearLayout.LayoutParams(0,-2,weight);
-        if(spaced) column.setMarginEnd(dp(5));
-        exitMetadata.addView(item,column);
+        exitMetadata.addView(item,new LinearLayout.LayoutParams(0,-2,1));
+    }
+
+    private void showExitValue(TextView view,int description,String value) {
+        view.setText(value);
+        view.setContentDescription(getString(description,value));
     }
 
     private void showMetadata(WarpProfile.Protocol protocol,ExitLocation location) {
         localMetadata.setVisibility(location==null?View.VISIBLE:View.GONE);
         exitMetadata.setVisibility(location==null?View.GONE:View.VISIBLE);
         if(location==null) {
-            protocolText.setText(pretty(protocol));
+            addressFamilyText.setText(family(protocol).label);
+            if (protocol==WarpProfile.Protocol.WWARP) {
+                WarpChain.Hops hops=WarpChain.Hops.load(this);
+                protocolText.setText(getString(warp_chain_label,hops.outer().name(),hops.inner().name()));
+            } else protocolText.setText(pretty(protocol));
         } else {
             String unknown=getString(R.string.exit_location_unknown);
-            exitCountry.setText(getString(R.string.exit_country,location.countryCode.isEmpty()?unknown:location.flag()));
-            exitDataCenter.setText(getString(R.string.exit_data_center,location.dataCenter.isEmpty()?unknown:location.dataCenter));
-            exitLatency.setText(exitDelayText(connectedDelay(currentNode()),unknown));
+            showExitValue(exitCountry,R.string.exit_country,location.countryCode.isEmpty()?unknown:location.flag());
+            showExitValue(exitDataCenter,R.string.exit_data_center,location.dataCenter.isEmpty()?unknown:location.dataCenter);
+            Long delay=connectedDelay(currentNode());
+            showExitValue(exitLatency,R.string.exit_latency,delay==null?unknown:formatDelay(delay));
+            exitLatency.setTextColor(delay==null?style.muted:delayColor(delay));
         }
     }
 
     private WarpVpnService.ActiveNode currentNode() {
-        return (connected()||switchingNode()) && vpn.node!=null && vpn.node.protocol()==protocol()?vpn.node:null;
+        return (connected()||switchingNode()) && vpn.node!=null && vpn.node.protocol()==protocol()
+                && vpn.node.family()==family()?vpn.node:null;
     }
 
     private String selectedNode(WarpVpnService.ActiveNode active) {
@@ -467,14 +550,14 @@ public final class MainActivity extends Activity {
     }
 
     private List<String> visibleNodes(List<NodeSelection.Score> cached,WarpVpnService.ActiveNode active) {
-        List<String> entries=HotRoute.visibleEndpoints(protocol(),fixed(),cached);
+        List<String> entries=HotRoute.visibleEndpoints(protocol(),family(),fixed(),cached);
         // A cache entry can expire while its tunnel is still connected.
         if(active!=null && !entries.contains(active.endpoint())) entries.add(active.endpoint());
         return entries;
     }
 
     private static String nodeName(WarpProfile.Protocol protocol,int index) {
-        return String.format(Locale.ROOT,"%s%02d",protocol.name(),index+1);
+        return String.format(Locale.ROOT,"%s%02d",protocol==WarpProfile.Protocol.WWARP?"GOOL":protocol.name(),index+1);
     }
 
     private void renderNodes(boolean lock,List<NodeSelection.Score> cached) {
@@ -533,7 +616,8 @@ public final class MainActivity extends Activity {
         AppHaptics.tick(this);
         if(connected()) {
             startService(new Intent(this,WarpVpnService.class).setAction(WarpVpnService.SWITCH)
-                    .putExtra(WarpVpnService.PROTOCOL,protocol().name()).putExtra(WarpVpnService.FIXED_ENDPOINT,endpoint));
+                    .putExtra(WarpVpnService.PROTOCOL,protocol().name()).putExtra(WarpVpnService.FAMILY,family().name())
+                    .putExtra(WarpVpnService.FIXED_ENDPOINT,endpoint));
         } else {
             prefs.edit().putString(fixedKey(),endpoint).apply();
             homeHint=0; refresh();
@@ -548,11 +632,14 @@ public final class MainActivity extends Activity {
             return;
         }
         WarpProfile.Protocol p=protocol();
+        IpFamily family=family();
         ScanIntensity l=level();
+        if (!connected() && !familyNetworkReady(family,true)) return;
         if(!registered(p)) { toast(s(registration_required)); return; }
-        List<String> targets=visibleNodes(new SelectionCache(this,p,l).load(),currentNode());
+        List<String> targets=visibleNodes(new SelectionCache(this,p,family,l).load(),currentNode());
+        if (targets.isEmpty()) return;
         boolean online=connected();
-        NodeDiagnostics.Job job=new NodeDiagnostics.Job(p,l,targets,online,currentNode());
+        NodeDiagnostics.Job job=new NodeDiagnostics.Job(p,family,l,targets,online,currentNode());
         NodeDiagnostics.current=job;
         refresh();
         if(online) {
@@ -563,10 +650,11 @@ public final class MainActivity extends Activity {
 
     private void renderDelays() {
         boolean possible=connected() || !locked()&&!NodeDiagnostics.hasSystemVpn(this);
+        if ((protocol()==WarpProfile.Protocol.WWARP || family()==IpFamily.V6) && nodeEntries.isEmpty()) possible=false;
         delayAction.setEnabled(possible&&!NodeDiagnostics.running());
         delayAction.setAlpha(delayAction.isEnabled()?1f:.46f);
         NodeDiagnostics.Job job=NodeDiagnostics.current;
-        boolean same=job!=null && job.protocol==protocol() && job.level==level();
+        boolean same=job!=null && job.protocol==protocol() && job.level==level() && job.family==family();
         WarpVpnService.ActiveNode active=currentNode();
         for(java.util.Map.Entry<String,DelayBadge> entry:delayBadges.entrySet()) {
             String ep=entry.getKey();
@@ -589,17 +677,6 @@ public final class MainActivity extends Activity {
 
     private String formatDelay(long result) {
         return result<0?"-1":getString(R.string.node_latency,result);
-    }
-
-    private CharSequence exitDelayText(Long result,String unknown) {
-        String value=result==null?unknown:formatDelay(result);
-        String label=getString(R.string.exit_latency,value);
-        int start=label.lastIndexOf(value);
-        if(start<0 || value.isEmpty()) return label;
-        SpannableString styled=new SpannableString(label);
-        int color=result==null?style.muted:delayColor(result);
-        styled.setSpan(new ForegroundColorSpan(color),start,start+value.length(),Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        return styled;
     }
 
     private int delayColor(long result) {
@@ -630,7 +707,8 @@ public final class MainActivity extends Activity {
     }
 
     private void drawSettings() {
-        NetworkSettings config=NetworkSettings.load(this);
+        editingDnsFamily=family();
+        NetworkSettings config=NetworkSettings.load(this,editingDnsFamily);
         saveDrafts.clear();
         idleSettings.clear();
         settingsForm.setFocusableInTouchMode(true);
@@ -646,12 +724,22 @@ public final class MainActivity extends Activity {
         updateNotice.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         updateNotice.setOnClickListener(v->openDownload());
         add(settingsForm,updateNotice,0);
-        refreshUpdateNotice();
 
-        LinearLayout protocols=group(s(connection_protocol),0);
-        protocolControl=dropdown(protocols,s(tunnel_protocol),protocol().ordinal(),new String[]{"AWG","WireGuard","MASQUE"},
-                i->switchProtocol(WarpProfile.Protocol.values()[i]));
-        LinearLayout appearance=group(s(R.string.appearance),14);
+        LinearLayout hops=group(s(connection_protocol),0);
+        hops.setId(R.id.settings_chain_protocols);
+        chainOptions=hops;
+        WarpChain.Hops selectedHops=WarpChain.Hops.load(this);
+        String[] wg={"WireGuard","AWG"};
+        View outerHop=dropdown(hops,s(warp_chain_outer),selectedHops.outer()==WarpProfile.Protocol.WG?0:1,wg,
+                i->changeHop(WarpChain.OUTER,i));
+        View innerHop=dropdown(hops,s(warp_chain_inner),selectedHops.inner()==WarpProfile.Protocol.WG?0:1,wg,
+                i->changeHop(WarpChain.INNER,i));
+        outerHop.setId(R.id.settings_warp_outer);
+        innerHop.setId(R.id.settings_warp_inner);
+        idleSettings.add(outerHop); idleSettings.add(innerHop);
+        add(hops,text(s(warp_chain_hint),12,style.muted,false),8);
+        LinearLayout appearance=group(s(R.string.appearance),0);
+        appearanceOptions=appearance;
         String theme=prefs.getString(HomeStyle.THEME_PREF,HomeStyle.DEFAULT_THEME);
         dropdown(appearance,s(R.string.theme),"light".equals(theme)?0:"dark".equals(theme)?1:2,
                 new String[]{s(theme_light),s(theme_dark),s(theme_system)},i->{
@@ -671,6 +759,7 @@ public final class MainActivity extends Activity {
         ScanIntensity[] intensities=ScanIntensity.values();
         TextView[] tickLabels=new TextView[intensities.length];
         TextView description=text("",12,style.muted,false);
+        intensityDescription=description;
         for(int i=0;i<tickLabels.length;i++) {
             TextView t=text(s(intensities[i].label),12,style.muted,false);
             t.setGravity(i==0?Gravity.START:i==tickLabels.length-1?Gravity.END:Gravity.CENTER);
@@ -678,7 +767,7 @@ public final class MainActivity extends Activity {
             tickLabels[i]=t;
         }
         IntensitySlider slider=new IntensitySlider(this,level(),draft->{
-            description.setText(draft.description(this));
+            description.setText(intensityText(draft));
             for(int i=0;i<tickLabels.length;i++)
                 tickLabels[i].setTextColor(draft==intensities[i]?style.orange:style.muted);
         },selected->{
@@ -693,7 +782,6 @@ public final class MainActivity extends Activity {
         slider.setSplitTrack(false);
         slider.setProgressTintList(ColorStateList.valueOf(style.tint));
         slider.setProgressBackgroundTintList(ColorStateList.valueOf(style.track));
-        slider.setThumbTintList(ColorStateList.valueOf(style.tint));
         add(selection,slider,2);
         LinearLayout ticks=row();
         for(int i=0;i<tickLabels.length;i++) {
@@ -712,14 +800,23 @@ public final class MainActivity extends Activity {
         auto.setOnCheckedChangeListener((button,checked)->
                 prefs.edit().putBoolean(NetworkSettings.AUTO_CONNECT,checked).apply());
 
+        addRoutingSettings();
         LinearLayout network=group(s(R.string.network),14);
+        network.setId(R.id.settings_network);
         idleSettings.add(edit(network,"MTU","","",Integer.toString(config.mtu),true,value->
                 prefs.edit().putInt(NetworkSettings.MTU,NetworkSettings.mtu(value)).apply()));
-        add(network,text(s(auto_mtu_hint),12,style.muted,false),7);
+        mtuHint=text(s(auto_mtu_hint),12,style.muted,false);
+        add(network,mtuHint,7);
+        familyControl=dropdownControl(network,s(address_family),family().ordinal(),new String[]{IpFamily.V4.label,IpFamily.V6.label},
+                i->switchFamily(IpFamily.values()[i]));
+        familyControl.row.setId(R.id.settings_address_family);
+        familyHint=text("",12,style.muted,false);
+        add(network,familyHint,7);
 
         LinearLayout dns=group("DNS",14);
-        EditText custom=edit(dns,s(custom_dns),"",s(default_dns_hint),config.customDns,false,
-                value->prefs.edit().putString(NetworkSettings.DNS,NetworkSettings.dns(value)).apply());
+        EditText custom=edit(dns,s(custom_dns),"",dnsPlaceholder(editingDnsFamily),config.customDns,false,
+                value->prefs.edit().putString(NetworkSettings.dnsKey(editingDnsFamily),
+                        NetworkSettings.dns(value,editingDnsFamily)).apply());
         Switch leak=toggle(dns,s(prevent_dns_leaks),config.protect);
         dnsInput=custom; dnsLeak=leak;
         leak.setOnCheckedChangeListener((button,checked)->prefs.edit().putBoolean(NetworkSettings.PROTECT,checked).apply());
@@ -735,9 +832,13 @@ public final class MainActivity extends Activity {
             dnsHint.setVisibility(checked?View.VISIBLE:View.GONE);
         });
         nodeExportSettings=new NodeExportSettings(this,settingsForm,style,protocol());
-        SettingsAbout.add(this,settingsForm,style);
+        settingsAbout=SettingsAbout.add(this,settingsForm,style,updates::checkNow,this::openDownload);
+        refreshAppUpdate();
     }
-    private void refreshUpdateNotice() { showAvailableUpdate(updates.availableTag()); }
+    private void refreshAppUpdate() {
+        showAvailableUpdate(updates.availableTag());
+        if(settings && settingsAbout!=null) settingsAbout.renderUpdate(updates.phase());
+    }
     void showAvailableUpdate(String tag) {
         if(updateNotice==null || !settings) return;
         updateNotice.setVisibility(tag==null?View.GONE:View.VISIBLE);
@@ -764,14 +865,147 @@ public final class MainActivity extends Activity {
         }
     }
     private void updateSettingsControls(boolean busy) {
-        if(!settings || protocolControl==null) return;
-        if(nodeExportSettings!=null) nodeExportSettings.refresh(protocol());
-        protocolControl.setEnabled(!registering() && pendingProtocol==null);
-        protocolControl.setAlpha(protocolControl.isEnabled()?1f:.45f);
+        if(!settings || chainOptions==null) return;
+        IpFamily effective=family();
+        if(nodeExportSettings!=null) nodeExportSettings.refresh(protocol(),effective);
+        chainOptions.setVisibility(protocol()==WarpProfile.Protocol.WWARP?View.VISIBLE:View.GONE);
+        LinearLayout.LayoutParams appearance=(LinearLayout.LayoutParams)appearanceOptions.getLayoutParams();
+        int margin=chainOptions.getVisibility()==View.VISIBLE?dp(14):0;
+        if(appearance.topMargin!=margin) { appearance.topMargin=margin; appearanceOptions.setLayoutParams(appearance); }
+        familyControl.select(effective.ordinal());
+        familyControl.row.setEnabled(!busy && protocol()!=WarpProfile.Protocol.WWARP);
+        familyControl.row.setAlpha(familyControl.row.isEnabled()?1f:.45f);
+        familyHint.setVisibility(effective==IpFamily.V6 || protocol()==WarpProfile.Protocol.WWARP?View.VISIBLE:View.GONE);
+        familyHint.setText(protocol()==WarpProfile.Protocol.WWARP?ipv6_chain_unavailable:ipv6_family_hint);
+        mtuHint.setText(effective==IpFamily.V6?ipv6_mtu_hint:auto_mtu_hint);
+        if (editingDnsFamily!=effective) {
+            if (dnsInput.hasFocus()) settingsForm.requestFocus();
+            editingDnsFamily=effective;
+            dnsInput.setText(prefs.getString(NetworkSettings.dnsKey(effective),""));
+            dnsInput.setHint(dnsPlaceholder(effective));
+            dnsInput.setError(null);
+            for (Draft draft:saveDrafts) if (draft.field==dnsInput) draft.valid=true;
+        }
         for(View control:idleSettings) control.setEnabled(!busy);
         boolean dnsEnabled=!busy && !prefs.getBoolean(NetworkSettings.NO_DNS,false);
         dnsInput.setEnabled(dnsEnabled);
         dnsLeak.setEnabled(dnsEnabled);
+    }
+
+    private void addRoutingSettings() {
+        LinearLayout routingGroup=group(s(routing),14);
+        routingGroup.setId(R.id.settings_routing);
+        RoutingPolicy.Country[] countries=RoutingPolicy.Country.values();
+        String[] names=new String[countries.length];
+        for(int i=0;i<countries.length;i++) names[i]=s(countries[i].label);
+        routingCountry=dropdownControl(routingGroup,s(route_country),RoutingPolicy.load(prefs).country().ordinal(),names,
+                i->changeRoutingCountry(countries[i]));
+        routingCountry.row.setId(R.id.settings_routing_country);
+
+        LinearLayout update=row();
+        routingDate=text("",12,style.muted,false);
+        routingDate.setId(R.id.settings_routing_date);
+        update.addView(routingDate,new LinearLayout.LayoutParams(0,-2,1));
+        routingButton=new SettingsTransferAction(this,style,route_update_now,route_retry,()->
+                routingUpdates.update(RoutingPolicy.load(prefs).country()));
+        routingButton.setId(R.id.settings_routing_update);
+        LinearLayout.LayoutParams action=new LinearLayout.LayoutParams(-2,-2);
+        action.setMarginStart(dp(8));
+        update.addView(routingButton,action);
+        add(routingGroup,update,7);
+        routingMessage=text("",12,style.muted,false);
+        routingMessage.setId(R.id.settings_routing_status);
+        routingMessage.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        add(routingGroup,routingMessage,4);
+        routingProgress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);
+        routingProgress.setId(R.id.settings_routing_progress);
+        routingProgress.setMax(100);
+        routingProgress.setProgressTintList(ColorStateList.valueOf(style.tint));
+        routingProgress.setIndeterminateTintList(ColorStateList.valueOf(style.tint));
+        routingProgress.setProgressBackgroundTintList(ColorStateList.valueOf(style.track));
+        routingProgress.setContentDescription(s(route_rule_progress));
+        LinearLayout.LayoutParams progress=new LinearLayout.LayoutParams(-1,dp(12));
+        progress.topMargin=dp(4);
+        routingGroup.addView(routingProgress,progress);
+    }
+
+    private void renderRouting() {
+        if(homeRouting==null) return;
+        RoutingPolicy policy=RoutingPolicy.load(prefs);
+        homeRouting.select(policy.mode().ordinal());
+        homeProtocol.select(protocol().ordinal());
+        enableDropdown(homeRouting,canChangeRoutingMode());
+        enableDropdown(homeProtocol,!registering() && pendingProtocol==null && !NodeDiagnostics.running());
+        long updated=routingUpdates.store.updatedAt(policy.country());
+        if(!settings || routingCountry==null) return;
+        routingCountry.select(policy.country().ordinal());
+        enableDropdown(routingCountry,canPickNode());
+        RoutingRuleUpdates.State state=routingUpdates.state(policy.country());
+        boolean busy=state.busy();
+        boolean error=state.phase()==RoutingRuleUpdates.Phase.FAILED;
+        routingButton.render(busy,error);
+        Locale locale=getResources().getConfiguration().getLocales().get(0);
+        boolean packaged=updated==0 && routingUpdates.store.hasBuiltIn(policy.country());
+        String date=updated==0?s(route_never):java.text.DateFormat.getDateInstance(java.text.DateFormat.MEDIUM,locale)
+                .format(new java.util.Date(updated));
+        routingDate.setText(packaged?s(route_builtin):getString(route_last_update,date));
+        String status=switch(state.phase()) {
+            case QUEUED, CHECK -> s(route_checking);
+            case PROXY -> s(download_retry_proxy);
+            case DOWNLOAD -> getString(route_downloading,state.percent());
+            case SAVE -> s(route_saving);
+            case FAILED -> s(packaged?route_update_failed_builtin:updated==0?route_update_failed_empty:route_update_failed_cached);
+            case IDLE -> updated==0 && !packaged?s(route_waiting_rules):"";
+        };
+        routingMessage.setTextColor(error?style.error:style.muted);
+        routingMessage.setText(status);
+        routingMessage.setVisibility(status.isEmpty()?View.GONE:View.VISIBLE);
+        routingProgress.setVisibility(busy?View.VISIBLE:View.GONE);
+        boolean determinate=state.phase()==RoutingRuleUpdates.Phase.DOWNLOAD || state.phase()==RoutingRuleUpdates.Phase.SAVE;
+        routingProgress.setIndeterminate(!determinate);
+        if(determinate) routingProgress.setProgress(state.percent());
+    }
+
+    void changeRoutingMode(RoutingPolicy.Mode mode) {
+        if(!canChangeRoutingMode() || mode==RoutingPolicy.load(prefs).mode()) return;
+        prefs.edit().putString(RoutingPolicy.MODE,mode.name()).apply();
+        WarpVpnService.routingChanged();
+        renderRouting();
+    }
+    void changeRoutingCountry(RoutingPolicy.Country country) {
+        if(!canPickNode() || country==RoutingPolicy.load(prefs).country()) return;
+        prefs.edit().putString(RoutingPolicy.COUNTRY,country.code).apply();
+        routingUpdates.countryChanged(country);
+        WarpVpnService.routingChanged();
+        renderRouting();
+    }
+    private static void enableDropdown(Dropdown dropdown,boolean enabled) {
+        dropdown.row.setEnabled(enabled);
+        dropdown.row.setAlpha(enabled?1f:.45f);
+    }
+
+    private String intensityText(ScanIntensity level) {
+        if (protocol()!=WarpProfile.Protocol.WWARP) return family()==IpFamily.V4?level.description(this):
+                level.description(this,Ipv6Candidates.limit(protocol(),level));
+        DesktopSelection.Policy p=DesktopSelection.Policy.forLevel(level);
+        return getString(warp_chain_intensity,level.poolSize(),level.goal,p.echoes(),p.seconds());
+    }
+    private String dnsPlaceholder(IpFamily family) { return s(family==IpFamily.V6?ipv6_dns_hint:default_dns_hint); }
+
+    void switchFamily(IpFamily target) {
+        if (target==family() || !target.supported(protocol()) || locked() || protocol()==WarpProfile.Protocol.WWARP) return;
+        if (settings) flushDrafts();
+        prefs.edit().putString(NetworkSettings.FAMILY,target.name()).apply();
+        if (intensityDescription!=null) intensityDescription.setText(intensityText(level()));
+        resetHome();
+        consume();
+    }
+
+    private void changeHop(String key,int choice) {
+        if (locked() || protocol()!=WarpProfile.Protocol.WWARP) return;
+        prefs.edit().putString(key,choice==0?"WG":"AWG").apply();
+        resetHome();
+        consume();
     }
 
     private LinearLayout group(String title,int gap) {
@@ -782,30 +1016,61 @@ public final class MainActivity extends Activity {
     }
     private View dropdown(LinearLayout parent,String title,int current,String[] choices,
                           java.util.function.IntConsumer action) {
+        return dropdownControl(parent,title,current,choices,action).row;
+    }
+    private final class Dropdown {
+        final View row;
+        final TextView value;
+        final String[] choices;
+        final String quickTitle;
+        int index=-1;
+        Dropdown(View row,TextView value,String[] choices,int selected,String quickTitle) {
+            this.row=row; this.value=value; this.choices=choices; this.quickTitle=quickTitle;
+            select(selected);
+        }
+        void select(int selected) {
+            if (index==selected) return;
+            index=selected;
+            value.setText(getString(R.string.settings_dropdown,choices[index]));
+            if(quickTitle!=null) row.setContentDescription(getString(R.string.quick_dropdown_a11y,quickTitle,choices[index]));
+        }
+    }
+    private Dropdown dropdownControl(LinearLayout parent,String title,int current,String[] choices,
+                                     java.util.function.IntConsumer action) {
+        Dropdown control=createDropdown(title,current,choices,action,false);
+        add(parent,control.row,10);
+        return control;
+    }
+    private Dropdown createDropdown(String title,int current,String[] choices,java.util.function.IntConsumer action,boolean compact) {
         LinearLayout line=row();
         line.setContentDescription(title);
+        line.setFocusable(true);
         line.setPadding(dp(12),dp(10),dp(12),dp(10));
         line.setMinimumHeight(dp(48));
-        line.setBackground(HomeStyle.shape(style.tile,dp(12)));
-        line.addView(text(title,14,style.text,false),new LinearLayout.LayoutParams(0,-2,1));
-        TextView value=text(getString(R.string.settings_dropdown,choices[current]),13,style.orange,false);
-        line.addView(value);
-        final int[] index={current};
+        line.setBackground(HomeStyle.shape(compact?style.card:style.tile,dp(compact?28:12)));
+        TextView value=text("",compact?15:13,style.orange,compact);
+        if(compact) {
+            line.setGravity(Gravity.CENTER);
+            value.setGravity(Gravity.CENTER);
+            line.addView(value,new LinearLayout.LayoutParams(-2,-2));
+        } else {
+            line.addView(text(title,14,style.text,false),new LinearLayout.LayoutParams(0,-2,1));
+            line.addView(value);
+        }
+        Dropdown control=new Dropdown(line,value,choices,current,compact?title:null);
         line.setOnClickListener(v->{
             ContextThemeWrapper context = new ContextThemeWrapper(this,style.dark?R.style.AppTheme:R.style.AppThemeLight);
             PopupMenu menu=new PopupMenu(context,line,Gravity.END);
-            for(int i=0;i<choices.length;i++) menu.getMenu().add(0,i,i,choices[i]).setChecked(i==index[0]);
+            for(int i=0;i<choices.length;i++) menu.getMenu().add(0,i,i,choices[i]).setChecked(i==control.index);
             menu.getMenu().setGroupCheckable(0,true,true);
             menu.setOnMenuItemClickListener(item->{
                 if(!line.isEnabled()) return false;
-                index[0]=item.getItemId();
-                value.setText(getString(R.string.settings_dropdown,choices[index[0]]));
-                action.accept(index[0]); return true;
+                control.select(item.getItemId());
+                action.accept(control.index); return true;
             });
             menu.show();
         });
-        add(parent,line,10);
-        return line;
+        return control;
     }
 
     private final class Draft implements Runnable {
@@ -821,7 +1086,8 @@ public final class MainActivity extends Activity {
             } catch(IllegalArgumentException e) {
                 valid=false;
                 int id=field.getId();
-                field.setError(s(id==R.id.settings_dns?invalid_dns:id==R.id.settings_timeout?invalid_timeout:invalid_mtu));
+                field.setError(s(id==R.id.settings_dns?(editingDnsFamily==IpFamily.V6?ipv6_invalid_dns:invalid_dns):
+                        id==R.id.settings_timeout?invalid_timeout:invalid_mtu));
             }
         }
     }
@@ -889,11 +1155,16 @@ public final class MainActivity extends Activity {
         if(power==null) return;
         boolean register=registering(), scan=scanning(), blocked=locked();
         boolean connected=connected()||switchingNode();
+        if(register || scan) connectionCard.clearReadySweep();
+        homeBrand.connected(connected);
         boolean connecting=launching || (vpn!=null&&(vpn.stage==WarpVpnService.Stage.STARTING||vpn.stage==WarpVpnService.Stage.VERIFYING));
         boolean stopping=vpn!=null&&vpn.stage==WarpVpnService.Stage.STOPPING;
+        settingsGear.enlargeGear(connected);
+        if(movingGear!=null) movingGear.enlargeGear(connected);
         WarpProfile.Protocol chosen=protocol();
         boolean enrolled=registered(chosen);
-        List<NodeSelection.Score> cached=enrolled?new SelectionCache(this,chosen,level()).load():java.util.Collections.emptyList();
+        List<NodeSelection.Score> cached=enrolled?new SelectionCache(this,chosen,family(),level()).load():
+                java.util.Collections.emptyList();
         boolean ready=!cached.isEmpty() && !scan && !register;
         power.setEnabled(!register&&!scan&&handoff==null&&pendingProtocol==null&&!stopping
                 && (!NodeDiagnostics.running()||connected));
@@ -906,8 +1177,7 @@ public final class MainActivity extends Activity {
         String title="", detail="";
         int percent=ready?100:enrolled?HomeStyle.Track.REGISTRATION:0;
         String badge=scanAttempted||!cached.isEmpty()?s(scan_again):s(scan_action);
-        boolean canResume=!blocked && chosen==WarpProfile.Protocol.MASQUE && enrolled
-                && ScanJournal.canContinue(this,chosen,level());
+        boolean canResume=!blocked && enrolled && canContinue(chosen,level());
         if (canResume) badge=s(scan_resume);
         scanAction.setLongClickable(canResume);
         HomeStyle.Track.Running running=HomeStyle.Track.Running.NONE;
@@ -918,7 +1188,7 @@ public final class MainActivity extends Activity {
             EnrollmentTask t=EnrollmentTask.current;
             title=getString(preparation_step_format,t.step.ordinal()+1,PREPARATION_STEPS,
                     s(t.step.label),s(t.title));
-            detail=s(registering);
+            detail=s(t.layer==0?registering:t.layer);
             percent=3+t.step.ordinal()*9;
             running=HomeStyle.Track.Running.REGISTER;
         } else if(scan) {
@@ -935,11 +1205,6 @@ public final class MainActivity extends Activity {
                     ? selectionTitle(LocalSelection.Step.SUMMARY,homeHint) : s(homeHint);
         }
         scanAction.setText(badge);
-        int lines=connecting?1:Integer.MAX_VALUE;
-        if(progressTitle.getMaxLines()!=lines) {
-            progressTitle.setMaxLines(lines);
-            progressTitle.setEllipsize(connecting?TextUtils.TruncateAt.END:null);
-        }
         progressTitle.setText(title);
         progressDetail.setText(detail);
         progressDetail.setVisibility(detail.isEmpty()?View.GONE:View.VISIBLE);
@@ -949,6 +1214,7 @@ public final class MainActivity extends Activity {
         showMetadata(chosen,connected?vpn.location:null);
         renderNodes(!canPickNode(),cached);
         updateSettingsControls(blocked);
+        renderRouting();
     }
 
     private String selectionTitle(LocalSelection.Step step,int title) {
@@ -963,7 +1229,7 @@ public final class MainActivity extends Activity {
             stopVpn();
             return;
         }
-        perform(EnrollmentTask.Action.CONNECT,fixed(),protocol(),level());
+        perform(EnrollmentTask.Action.CONNECT,fixed(),protocol(),family(),level());
     }
     private void stopVpn() {
         startService(new Intent(this,WarpVpnService.class).setAction(WarpVpnService.STOP));
@@ -973,6 +1239,7 @@ public final class MainActivity extends Activity {
         if(settings) flushDrafts();
         boolean scan=scanning(), tunnel=vpnBusy();
         prefs.edit().putString("protocol",target.name()).apply();
+        if (intensityDescription!=null) intensityDescription.setText(intensityText(level()));
         resetHome();
         if(handoff==null && (scan||tunnel))
             handoff=tunnel?ProtocolHandoff.RECONNECT:ProtocolHandoff.SELECT;
@@ -985,47 +1252,76 @@ public final class MainActivity extends Activity {
         if(scanning()) { ScanService.current.cancel.set(true); refresh(); return; }
         if(!locked()) {
             WarpProfile.Protocol p=protocol();
+            IpFamily family=family();
             ScanIntensity l=level();
-            boolean resample=p==WarpProfile.Protocol.MASQUE && !ScanJournal.canContinue(this,p,l);
-            perform(resample?EnrollmentTask.Action.RESCAN:EnrollmentTask.Action.SCAN,null,p,l);
+            boolean resample=supportsResample(p,family) && !canContinue(p,l);
+            perform(resample?EnrollmentTask.Action.RESCAN:EnrollmentTask.Action.SCAN,null,p,family,l);
         }
     }
     private boolean showResampleOption(View anchor) {
         WarpProfile.Protocol p=protocol();
+        IpFamily family=family();
         ScanIntensity l=level();
-        if (locked() || p!=WarpProfile.Protocol.MASQUE || !registered(p) || !ScanJournal.canContinue(this,p,l))
+        if (locked() || !registered(p) || !canContinue(p,l))
             return false;
         android.widget.PopupMenu menu=new android.widget.PopupMenu(this,anchor,Gravity.END);
         menu.getMenu().add(scan_again).setOnMenuItemClickListener(item->{
-            if (!locked() && p==protocol() && l==level()) perform(EnrollmentTask.Action.RESCAN,null,p,l);
+            if (!locked() && p==protocol() && l==level() && family==family())
+                perform(EnrollmentTask.Action.RESCAN,null,p,family,l);
             return true;
         });
         menu.show();
         return true;
     }
+    private static boolean supportsResample(WarpProfile.Protocol p,IpFamily family) {
+        return family==IpFamily.V6 || p==WarpProfile.Protocol.MASQUE || p==WarpProfile.Protocol.WWARP;
+    }
+    private boolean canContinue(WarpProfile.Protocol p,ScanIntensity l) {
+        if (p==WarpProfile.Protocol.WWARP) return WarpChainSelection.canContinue(this,WarpChain.Hops.load(this),l);
+        IpFamily family=family(p);
+        return supportsResample(p,family) && ScanJournal.canContinue(this,p,family,l);
+    }
+    private String bootstrapKey(WarpProfile.Protocol p,IpFamily family,ScanIntensity l) {
+        String key=CacheBootstrap.key(p,l)+family.keySuffix;
+        return p==WarpProfile.Protocol.WWARP?key+"/"+WarpChain.Hops.load(this).key():key;
+    }
     private boolean autoConnect() { return prefs.getBoolean(NetworkSettings.AUTO_CONNECT,false); }
     private void bootstrapMissingCache() {
         if(!visible || locked() || CacheBootstrap.suspendedForInstrumentation) return;
         WarpProfile.Protocol protocol=protocol();
+        IpFamily family=family();
+        if (!familyNetworkReady(family,false)) return;
         ScanIntensity level=level();
         boolean registered=registered(protocol);
-        boolean cached=registered && !new SelectionCache(this,protocol,level).load().isEmpty();
-        if(bootstrap.claim(protocol,level,cached)) perform(EnrollmentTask.Action.SCAN,null,protocol,level);
+        boolean cached=registered && !new SelectionCache(this,protocol,family,level).load().isEmpty();
+        if(bootstrap.claim(bootstrapKey(protocol,family,level),cached))
+            perform(EnrollmentTask.Action.SCAN,null,protocol,family,level);
     }
 
-    private void perform(EnrollmentTask.Action action,String endpoint,WarpProfile.Protocol p,ScanIntensity l) {
+    private boolean familyNetworkReady(IpFamily family,boolean notify) {
+        if (family!=IpFamily.V6 || NetworkSettings.hasIpv6Route(this)) {
+            if (homeHint==ipv6_network_required) homeHint=0;
+            return true;
+        }
+        homeHint=ipv6_network_required;
+        if (notify) { refresh(); toast(s(ipv6_network_required)); }
+        return false;
+    }
+    private void perform(EnrollmentTask.Action action,String endpoint,WarpProfile.Protocol p,IpFamily family,ScanIntensity l) {
         homeHint=0;
-        if(!registered(p)) {
-            bootstrap.mark(p,l);
-            EnrollmentTask.start(this,new EnrollmentTask(p==WarpProfile.Protocol.MASQUE,action,endpoint,p,l));
+        if (!familyNetworkReady(family,true)) return;
+        if(!WarpRegistration.available(this,p,family)) {
+            bootstrap.mark(bootstrapKey(p,family,l));
+            EnrollmentTask.start(this,new EnrollmentTask(action,endpoint,p,l,family));
             return;
         }
-        if(action!=EnrollmentTask.Action.CONNECT || (endpoint==null && new SelectionCache(this,p,l).load().isEmpty()))
-            startScan(new ScanService.Job(p,l,action==EnrollmentTask.Action.RESCAN));
-        else requestVpn(p,l,endpoint,endpoint==null);
+        if(action!=EnrollmentTask.Action.CONNECT || (endpoint==null && new SelectionCache(this,p,family,l).load().isEmpty()))
+            startScan(new ScanService.Job(p,family,l,action==EnrollmentTask.Action.RESCAN,
+                    (p==WarpProfile.Protocol.WWARP || family==IpFamily.V6) && action==EnrollmentTask.Action.CONNECT));
+        else requestVpn(p,family,l,endpoint,endpoint==null);
     }
     private void startScan(ScanService.Job j) {
-        bootstrap.mark(j.protocol,j.level);
+        bootstrap.mark(bootstrapKey(j.protocol,j.family,j.level));
         ScanService.begin(this,j);
     }
     void onVpnStatus(WarpVpnService.Status state) {
@@ -1040,43 +1336,51 @@ public final class MainActivity extends Activity {
         consume();
     }
     private void consume() {
+        boolean selectionSucceeded=false;
         if(visible) {
             EnrollmentTask task=EnrollmentTask.current;
             if(task!=null && task.done) {
-                bootstrap.mark(task.protocol,task.level);
+                bootstrap.mark(bootstrapKey(task.protocol,task.family,task.level));
                 EnrollmentTask.current=null;
                 if(task.error!=null) { homeHint=registration_failed; toast(task.error.get(this)); }
-                else perform(task.action,task.endpoint,task.protocol,task.level);
+                else perform(task.action,task.endpoint,task.protocol,task.family,task.level);
             }
             ScanService.Job j=ScanService.current;
             if(j!=null && j.done) {
-                bootstrap.mark(j.protocol,j.level);
+                bootstrap.mark(bootstrapKey(j.protocol,j.family,j.level));
                 ScanService.current=null;
-                boolean current=handoff==null && j.protocol==protocol() && j.level==level();
+                boolean current=handoff==null && j.protocol==protocol() && j.family==family() && j.level==level();
                 if(current) {
                     scanAttempted=true;
                     homeHint=j.title;
+                    selectionSucceeded=j.found>0 && !j.cancel.get();
                 }
-                if(ProtocolHandoff.connectAfterScan(autoConnect(),j.found,j.cancel.get(),current))
-                    requestVpn(j.protocol,j.level,null,false);
+                if(ProtocolHandoff.connectAfterScan(autoConnect()||j.connectWhenReady,j.found,j.cancel.get(),current))
+                    requestVpn(j.protocol,j.family,j.level,null,false);
             }
             if(vpn!=null && vpn.retryScan!=null) {
                 ScanService.Job retry=vpn.retryScan;
                 WarpVpnService.acknowledgeScan(vpn);
                 vpn=null;
-                if(handoff==null && retry.protocol==protocol() && retry.level==level()) startScan(retry);
+                if(handoff==null && retry.protocol==protocol() && retry.family==family() && retry.level==level()
+                        && familyNetworkReady(retry.family,true)) startScan(retry);
             }
             if(handoff!=null && !scanning() && !vpnBusy()) {
                 WarpProfile.Protocol p=protocol();
+                IpFamily family=family();
                 ScanIntensity l=level();
-                ProtocolHandoff.Next next=handoff.next(registered(p) && !new SelectionCache(this,p,l).load().isEmpty());
+                ProtocolHandoff transition=handoff;
+                ProtocolHandoff.Next next=transition.next(registered(p) && !new SelectionCache(this,p,family,l).load().isEmpty());
                 handoff=null;
-                if(next==ProtocolHandoff.Next.SCAN) perform(EnrollmentTask.Action.SCAN,null,p,l);
-                if(next==ProtocolHandoff.Next.CONNECT) perform(EnrollmentTask.Action.CONNECT,fixed(),p,l);
+                if(next==ProtocolHandoff.Next.SCAN) perform(
+                        (p==WarpProfile.Protocol.WWARP || family==IpFamily.V6) && transition==ProtocolHandoff.RECONNECT
+                                ?EnrollmentTask.Action.CONNECT:EnrollmentTask.Action.SCAN,null,p,family,l);
+                if(next==ProtocolHandoff.Next.CONNECT) perform(EnrollmentTask.Action.CONNECT,fixed(),p,family,l);
             }
         }
         bootstrapMissingCache();
         refresh();
+        if(selectionSucceeded && connectionCard!=null) connectionCard.playReadySweep();
         maybeRequestConnectedNotifications();
     }
 
@@ -1096,9 +1400,10 @@ public final class MainActivity extends Activity {
             WarpVpnService.refreshNotificationLanguage();
     }
 
-    private void requestVpn(WarpProfile.Protocol p,ScanIntensity l,String endpoint,boolean retry) {
+    private void requestVpn(WarpProfile.Protocol p,IpFamily family,ScanIntensity l,String endpoint,boolean retry) {
+        if (!familyNetworkReady(family,true)) return;
         if(settings) flushDrafts();
-        pendingProtocol=p; pendingLevel=l; pendingFixed=endpoint; pendingStale=retry;
+        pendingProtocol=p; pendingFamily=family; pendingLevel=l; pendingFixed=endpoint; pendingStale=retry;
         Intent consent=VpnService.prepare(this);
         if(consent!=null) { refresh(); startActivityForResult(consent,VPN_PERMISSION); }
         else launchVpn();
@@ -1107,6 +1412,7 @@ public final class MainActivity extends Activity {
         if(pendingProtocol==null) return;
         Intent intent=new Intent(this,WarpVpnService.class).setAction(WarpVpnService.START)
                 .putExtra(WarpVpnService.PROTOCOL,pendingProtocol.name())
+                .putExtra(WarpVpnService.FAMILY,pendingFamily.name())
                 .putExtra(WarpVpnService.INTENSITY,pendingLevel.name())
                 .putExtra(WarpVpnService.CANDIDATE,NodeSelection.AUTO)
                 .putExtra(WarpVpnService.FIXED_ENDPOINT,pendingFixed)
@@ -1128,7 +1434,9 @@ public final class MainActivity extends Activity {
     private void resetHome() { homeHint=0; scanAttempted=false; }
     private void toast(String message) { Toast.makeText(this,message,Toast.LENGTH_LONG).show(); }
     private static String pretty(WarpProfile.Protocol p) {
-        return switch(p) { case AWG -> "AmneziaWG"; case WG -> "WireGuard"; case MASQUE -> "MASQUE"; };
+        return switch(p) {
+            case AWG -> "AmneziaWG"; case WG -> "WireGuard"; case MASQUE -> "MASQUE"; case WWARP -> "WARP-in-WARP";
+        };
     }
     private LinearLayout column() {
         LinearLayout l=new LinearLayout(this); l.setOrientation(LinearLayout.VERTICAL); return l;

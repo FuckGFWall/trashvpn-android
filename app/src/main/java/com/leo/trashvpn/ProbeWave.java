@@ -43,9 +43,12 @@ final class ProbeWave {
             proxies.append(WarpProfile.proxyYaml(p,eps.get(i),name,id,settings,
                     Math.min(settings.probeSeconds,H3_HANDSHAKE_SECONDS)));
             listeners.append("  - name: probe-").append(i).append("\n    type: tunnel\n    listen: 127.0.0.1\n    port: ")
-                .append(ports.get(i)).append("\n    network: [tcp]\n    target: www.cloudflare.com:443\n    proxy: ").append(name).append('\n');
+                .append(ports.get(i)).append("\n    network: [tcp]\n    target: ").append(LocalSelection.listenerTarget(settings.family))
+                .append("\n    proxy: ").append(name).append('\n');
         }
-        return "mode: rule\nipv6: false\nallow-lan: false\nlog-level: silent\ngeo-auto-update: false\nfind-process-mode: off\nrules: ['MATCH,REJECT']\n"+listeners+proxies;
+        return "mode: rule\nipv6: "+(settings.family==IpFamily.V6)
+                +"\nallow-lan: false\nlog-level: silent\ngeo-auto-update: false\nfind-process-mode: off\nrules: ['MATCH,REJECT']\n"
+                +listeners+proxies;
     }
 
     private static boolean transientTransportFailure(IOException failure) {
@@ -114,7 +117,7 @@ final class ProbeWave {
             try {
                 List<Callable<ProbeResult>> jobs=new ArrayList<>();
                 for (int port:ports) jobs.add(()->probe(p,settings.probeMillis(),deadline,stop,SystemClock::elapsedRealtime,
-                        ms->LocalSelection.trace(port,true,ms,stop).elapsedMs));
+                        ms->LocalSelection.trace(port,settings.family,true,ms,stop).elapsedMs));
                 long remaining=deadline-SystemClock.elapsedRealtime();
                 if (remaining<=0) return null;
                 List<Future<ProbeResult>> results=workers.invokeAll(jobs,remaining,TimeUnit.MILLISECONDS);

@@ -7,6 +7,7 @@ import static org.junit.Assert.*;
 public class HotRouteTest {
     @Test public void selectorRetainsInitialAndEachTraceUsesAnIndependentRoute() {
         for(WarpProfile.Protocol p:WarpProfile.Protocol.values()) {
+            if (p==WarpProfile.Protocol.WWARP) continue; // Explicit two-identity coverage is in WarpChainTest.
             String first=p.endpoints.get(1), second=p.endpoints.get(0);
             String key=Base64.getEncoder().encodeToString(new byte[p==WarpProfile.Protocol.MASQUE?91:32]);
             TunnelIdentity id=new TunnelIdentity(p==WarpProfile.Protocol.MASQUE,key,key,"172.16.0.2","");

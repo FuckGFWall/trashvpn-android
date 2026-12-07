@@ -23,6 +23,7 @@ final class NodeDiagnostics {
     static final class Job {
         final WarpProfile.Protocol protocol;
         final ScanIntensity level;
+        final IpFamily family;
         final List<String> endpoints;
         final boolean viaVpnService;
         final WarpVpnService.ActiveNode activeNode;
@@ -34,8 +35,12 @@ final class NodeDiagnostics {
         }
         Job(WarpProfile.Protocol p,ScanIntensity level,List<String> endpoints,boolean connected,
                 WarpVpnService.ActiveNode activeNode) {
+            this(p,IpFamily.V4,level,endpoints,connected,activeNode);
+        }
+        Job(WarpProfile.Protocol p,IpFamily family,ScanIntensity level,List<String> endpoints,boolean connected,
+                WarpVpnService.ActiveNode activeNode) {
             protocol=p; this.level=level; this.endpoints=Collections.unmodifiableList(new ArrayList<>(endpoints));
-            viaVpnService=connected;
+            this.family=family; viaVpnService=connected;
             this.activeNode=activeNode;
         }
     }
@@ -51,9 +56,16 @@ final class NodeDiagnostics {
         Context app=ctx.getApplicationContext();
         new Thread(()->{
             try(MihomoSession session=new MihomoSession()) {
-                NetworkSettings settings=NetworkSettings.load(app);
+                NetworkSettings.requireRoute(app,job.family);
+                NetworkSettings settings=NetworkSettings.load(app,job.family);
                 HotRoute route=HotRoute.allocate(job.endpoints);
-                session.configure(app,route.profile(job.protocol,WarpRegistration.identity(app,job.protocol),settings,false));
+                if (job.protocol==WarpProfile.Protocol.WWARP) {
+                    WarpChain.Scope scope=WarpChain.active(app,job.level);
+                    if (scope==null) throw new IOException("No verified WARP chain");
+                    WarpChain.Path path=new WarpChain.Path(scope,WarpChain.Identities.load(app));
+                    session.configure(app,route.profile(job.protocol,null,path,settings,
+                            settings.effectiveMtu(NetworkSettings.linkMtu(app)),false));
+                } else session.configure(app,route.profile(job.protocol,WarpRegistration.identity(app,job.protocol,job.family),settings,false));
                 measure(app,job,route,settings.probeMillis(),()->!hasSystemVpn(app));
             } catch(Exception | LinkageError e) {
                 DiagnosticLog.warn(app,LATENCY,"Delay check failed: "+e.getClass().getSimpleName());
@@ -61,6 +73,7 @@ final class NodeDiagnostics {
         },"node-connectivity").start();
     }
     static void measure(Context context,Job job,HotRoute route,int timeoutMs,BooleanSupplier pathTrusted) throws InterruptedException {
+        if (job.endpoints.isEmpty()) return;
         ExecutorService pool=Executors.newFixedThreadPool(Math.min(4,job.endpoints.size()));
         try {
             List<Callable<Void>> tasks=new ArrayList<>();
@@ -68,7 +81,7 @@ final class NodeDiagnostics {
                 if(job.cancel.get()) return null;
                 long started=SystemClock.elapsedRealtime();
                 HotRoute.Node node=route.nodes.get(endpoint);
-                WarpProbe.Result r=node==null||!pathTrusted.getAsBoolean()?null:probe(node.port,timeoutMs,job.cancel);
+                WarpProbe.Result r=node==null||!pathTrusted.getAsBoolean()?null:probe(node.port,job.family,timeoutMs,job.cancel);
                 // Keep even instant results visible as in-flight, without adding animation time to RTT.
                 long frameTime=280-(SystemClock.elapsedRealtime()-started);
                 if(frameTime>0 && !job.cancel.get()) Thread.sleep(frameTime);
@@ -86,8 +99,11 @@ final class NodeDiagnostics {
         } finally { pool.shutdownNow(); }
     }
     static WarpProbe.Result probe(int port,int timeout,AtomicBoolean cancel) {
+        return probe(port,IpFamily.V4,timeout,cancel);
+    }
+    static WarpProbe.Result probe(int port,IpFamily family,int timeout,AtomicBoolean cancel) {
         try {
-            WarpProbe.Result r=LocalSelection.trace(port,false,timeout,cancel);
+            WarpProbe.Result r=LocalSelection.trace(port,family,false,timeout,cancel);
             return !cancel.get() && r.marker.verified()?r:null;
         } catch(IOException e) { return null; }
     }

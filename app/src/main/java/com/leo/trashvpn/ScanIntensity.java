@@ -29,6 +29,10 @@ enum ScanIntensity {
     int workers() { return new int[]{6,8,10}[ordinal()]; }
     int poolSize() { return new int[]{48,112,224}[ordinal()]; }
     String description(Context context) {
-        return context.getString(R.string.intensity_description,workers(),poolSize(),goal,samples,seconds);
+        return description(context,poolSize());
+    }
+    String description(Context context,int candidateLimit) {
+        return context.getString(R.string.intensity_description,Math.min(workers(),candidateLimit),
+                candidateLimit,goal,samples,seconds);
     }
 }
